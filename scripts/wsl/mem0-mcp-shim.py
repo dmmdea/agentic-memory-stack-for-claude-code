@@ -66,6 +66,7 @@ def _resolve_tenant(user_id):
     env = (os.environ.get("MEM0_DEFAULT_USER_ID") or "").strip()
     if env:
         return env
+    wsl_user = None
     try:
         lines = (Path.home() / ".mem0" / "stack.env").read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -75,11 +76,13 @@ def _resolve_tenant(user_id):
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        if key.strip() == "MEM0_WSL_USER":
-            val = val.strip().strip("\"'").strip()
-            if val:
-                return val
-    return user_id
+        k = key.strip()
+        val = val.strip().strip("\"'").strip()
+        if k == "MEM0_DEFAULT_USER_ID" and val:
+            return val
+        if k == "MEM0_WSL_USER" and val and wsl_user is None:
+            wsl_user = val
+    return wsl_user or user_id
 
 import base64 as _b64
 import json as _json
@@ -123,7 +126,10 @@ def _request(method: str, path: str, *, json: dict | None = None, params: dict |
     unreachable, or answering a _RETRYABLE_STATUS).
     Propagates httpx.HTTPStatusError (a real answer is never masked with a stale read)."""
     last_exc = None
-    for url, source in ((AUTHORITY_URL, "authority"), (LOCAL_URL, "local-replica")):
+    targets = [(AUTHORITY_URL, "authority")]
+    if LOCAL_URL.rstrip("/") != AUTHORITY_URL.rstrip("/"):
+        targets.append((LOCAL_URL, "local-replica"))
+    for url, source in targets:
         try:
             r = httpx.request(method, f"{url}{path}", json=json, params=params,
                               headers=_headers(), timeout=_timeout(read_timeout))
@@ -187,30 +193,46 @@ def _queue_op(op: str, args: dict) -> dict:
         f.write(_json.dumps(rec) + "\n")
     return {"queued": True, "op": op, "event": "QUEUED_OFFLINE", "key": key}
 
+def _outbox_files() -> list[Path]:
+    replaying = OUTBOX.with_suffix(".replaying.jsonl")
+    return [p for p in (replaying, OUTBOX) if p.exists()]
+
+
 def _pending_adds(query: str) -> list[dict]:
     """Outbox adds whose text matches `query` (case-insensitive substring),
     shaped for merging into offline read results with a pending_sync marker."""
-    if not OUTBOX.exists():
+    files = _outbox_files()
+    if not files:
         return []
     q = (query or "").lower()
     out = []
-    for line in OUTBOX.read_text(encoding="utf-8").splitlines():
+    for fpath in files:
         try:
-            rec = _json.loads(line)
-        except Exception:
+            lines = fpath.read_text(encoding="utf-8").splitlines()
+        except OSError:
             continue
-        if rec.get("op") != "add":
-            continue
-        text = (rec.get("args") or {}).get("text", "")
-        if q in text.lower():
-            out.append({"memory": text, "pending_sync": True, "queued_ts": rec.get("queued_ts")})
+        for line in lines:
+            try:
+                rec = _json.loads(line)
+            except Exception:
+                continue
+            if rec.get("op") != "add":
+                continue
+            text = (rec.get("args") or {}).get("text", "")
+            if q in text.lower():
+                out.append({"memory": text, "pending_sync": True, "queued_ts": rec.get("queued_ts")})
     return out
 
+
 def _pending_op_count() -> int:
-    """Number of queued (non-empty) outbox lines awaiting sync."""
-    if not OUTBOX.exists():
-        return 0
-    return sum(1 for line in OUTBOX.read_text(encoding="utf-8").splitlines() if line.strip())
+    """Number of queued (non-empty) outbox lines awaiting sync (including .replaying.jsonl)."""
+    total = 0
+    for fpath in _outbox_files():
+        try:
+            total += sum(1 for line in fpath.read_text(encoding="utf-8").splitlines() if line.strip())
+        except OSError:
+            continue
+    return total
 
 # MEM-19 (2026-07-03): stamp the hook contract version on the shim's POSTs so
 # /health/deep checks.hook_contract.missing stays 0 for MCP traffic (the shim
@@ -840,7 +862,7 @@ def episodic_get(episode_id: int) -> dict:
 
     episode_id: integer id from episodic_search or episodic_recent results.
     """
-    data, source = _request("GET", f"/v1/episodes/{episode_id}")
+    data, source = _request("GET", f"/v1/episodes/{episode_id}", params={"mask": "true"})
     if source == "local-replica" and isinstance(data, dict):
         data["source"] = "local-replica"
         data["stale_note"] = "served from local replica; authority unreachable"
@@ -914,7 +936,7 @@ def goals_blocked(brand: str | None = None, limit: int = 10) -> list[dict]:
 def goal_details(goal_id: int) -> dict:
     """Full goal detail including linked_episode_count and parent reference.
     Use to investigate a specific goal."""
-    data, source = _request("GET", f"/v1/goals/{goal_id}")
+    data, source = _request("GET", f"/v1/goals/{goal_id}", params={"mask": "true"})
     if source == "local-replica" and isinstance(data, dict):
         data["source"] = "local-replica"
         data["stale_note"] = "served from local replica; authority unreachable"
@@ -999,10 +1021,19 @@ def memory_get_media(memory_id: str, index: int = 0) -> dict:
         mime = r.headers.get("content-type", "application/octet-stream").split(";")[0].strip()
         m = re.search(r'filename="?([^";]+)"?', r.headers.get("content-disposition", ""))
         ext = (m.group(1).rsplit(".", 1)[-1] if m and "." in m.group(1) else mime.rsplit("/", 1)[-1]).lower()
-        out_dir = Path(os.environ.get("TMPDIR") or "/tmp") / "ams-media"
+        base_tmp = os.environ.get("TMPDIR") or os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        out_dir = Path(base_tmp) / "ams-media"
         out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(out_dir, 0o700)
+        except OSError:
+            pass
         out = out_dir / f"{re.sub(r'[^0-9a-fA-F-]', '', memory_id)}-{int(index)}.{re.sub(r'[^0-9a-z]', '', ext) or 'bin'}"
         out.write_bytes(r.content)
+        try:
+            os.chmod(out, 0o600)
+        except OSError:
+            pass
         return {"path": str(out), "windows_path": _windows_path(str(out)), "mime": mime,
                 "bytes": len(r.content), "source": source}
     return {"error": f"authority and local replica both unreachable: {last}"}
@@ -1162,7 +1193,7 @@ def open_question_resolve(open_question_id: int, resolution_text: str,
 @mcp.tool
 def open_question_details(open_question_id: int) -> dict:
     """Full detail on a frontier question including related goal title."""
-    data, source = _request("GET", f"/v1/open_questions/{open_question_id}")
+    data, source = _request("GET", f"/v1/open_questions/{open_question_id}", params={"mask": "true"})
     if source == "local-replica" and isinstance(data, dict):
         data["source"] = "local-replica"
         data["stale_note"] = "served from local replica; authority unreachable"
@@ -1217,7 +1248,7 @@ def _drain_outbox_async() -> None:
 # (AMS-02). A stale copy carries a stale literal here, the server compares it to its own
 # STACK_VERSION, and the mcp-shim manifest row goes 'degraded'.
 # BUMPED WITH THE REPO VERSION — mem0-server/tests/test_capabilities.py pins the two.
-SHIM_STACK_VERSION = "1.42.0"
+SHIM_STACK_VERSION = "1.43.0"
 
 
 def _write_start_receipt() -> None:
@@ -1240,13 +1271,15 @@ def _write_start_receipt() -> None:
         import socket
         rcpt = Path.home() / ".mem0" / "mcp-shim-receipt.json"
         rcpt.parent.mkdir(parents=True, exist_ok=True)
-        rcpt.write_text(_json.dumps({
+        tmp = rcpt.with_suffix(f".json.{os.getpid()}.tmp")
+        tmp.write_text(_json.dumps({
             "ts": int(_dt.datetime.now(_dt.timezone.utc).timestamp()),
             "host": socket.gethostname(),
             "stack_version": SHIM_STACK_VERSION,
             "authority": AUTHORITY_URL,
             "pid": os.getpid(),
         }), encoding="utf-8")
+        os.replace(tmp, rcpt)
     except Exception:
         pass  # a liveness receipt must never delay or break the MCP server
 

@@ -3,6 +3,7 @@ Description=v0.19 I.3: weekly offline contradiction sweep (canonical vs similar 
 After=network-online.target
 
 [Service]
+UMask=0077
 Type=oneshot
 # C5 (2026-07-03, audit decision 2026-06-14): contradiction judging is JUDGMENT
 # work -> the judge provider (Codex via the Windows shim (:18792) by default); local models are never the judge

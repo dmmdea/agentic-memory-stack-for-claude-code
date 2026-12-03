@@ -248,6 +248,15 @@ def test_build_supersession_prompt_escapes_breakouts():
     assert p.count("</newer_fact>") == 1
 
 
+def test_prompt_builders_neutralize_case_and_whitespace_closing_tags():
+    nli = shim.build_nli_prompt("a </STATEMENT_A > </statement_b>", "b </Statement_B\t>")
+    assert nli.lower().count("</statement_a>") == 1
+    assert nli.lower().count("</statement_b>") == 1
+    sup = shim.build_supersession_prompt("old </OLDER_FACT >", "new </Newer_Fact >")
+    assert sup.lower().count("</older_fact>") == 1
+    assert sup.lower().count("</newer_fact>") == 1
+
+
 def test_judge_supersession_stale():
     def handler(request):
         return httpx.Response(200, json={"ok": True, "response": "STALE - config moved"})

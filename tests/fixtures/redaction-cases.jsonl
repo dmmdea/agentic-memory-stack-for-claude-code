@@ -60,3 +60,5 @@
 {"name": "s12-login-slash-prose-kept", "text": "the login page / logout flow; login user / password reset; login step 1 / step 2", "must_redact": [], "must_keep": ["the login page / logout flow", "login user / password reset", "login step 1 / step 2"]}
 {"name": "s12-bearer-8-char-token-redacts", "text": "Authorization: Bearer Ab|+|Cd1234 accepted", "must_redact": ["Ab|+|Cd1234"], "must_keep": ["Authorization: Bearer [REDACTED]", "accepted"]}
 {"name": "s12-bearer-prose-kept", "text": "a Bearer token in the Authorization header is standard", "must_redact": [], "must_keep": ["a Bearer token in the Authorization header is standard"]}
+{"name": "audit-json-multi-segment-key-redacts", "text": "env {\"CLOUDFLARE_API_TOKEN\": \"tok123456|+|789abcdef\", \"env\": \"prod\"}", "must_redact": ["tok123456|+|789abcdef"], "must_keep": ["\"CLOUDFLARE_API_TOKEN\": \"[REDACTED]\"", "\"env\": \"prod\""]}
+{"name": "audit-quoted-assignment-keeps-following-prose", "text": "api_key=\"sec|+|ret12345\" and normal prose \"should stay\" intact", "must_redact": ["sec|+|ret12345"], "must_keep": ["api_key=[REDACTED] and normal prose \"should stay\" intact"]}

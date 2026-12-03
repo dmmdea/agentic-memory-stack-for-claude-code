@@ -3,6 +3,7 @@ Description=agentic-memory-stack offline watcher tick (Linux replica: probe the 
 After=default.target
 
 [Service]
+UMask=0077
 Type=oneshot
 # The watcher runs on the thin-client venv (stdlib-only script; the venv python is what the
 # sibling replay-ops.py needs for httpx). Both scripts are deployed beside the MCP shim.

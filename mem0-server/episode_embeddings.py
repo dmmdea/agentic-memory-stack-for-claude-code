@@ -80,20 +80,30 @@ def _indexable_summary(summary) -> bool:
     return bool(summary) and len(summary.strip()) >= MIN_SUMMARY_CHARS
 
 
-def _brand_admits(row_brand: Optional[str], brand: Optional[str], only_brand_neutral: bool) -> bool:
-    """Fail-closed brand gate — byte-for-byte the goals/OQ $brandGate semantics.
+def _brand_admits(row_brand: Optional[str], brand: Optional[str], only_brand_neutral: bool,
+                  shared_brands: Optional[set] = None) -> bool:
+    """Fail-closed brand gate — mirrors admission_gate / goals / OQ $brandGate semantics.
 
-    * known session brand -> admit same-brand OR brand-neutral (null/empty) rows.
-    * unknown brand (falsy) + only_brand_neutral -> admit ONLY brand-neutral rows
+    * known session brand -> admit same-brand (case-insensitive) OR brand-neutral OR shared_brands rows.
+    * unknown brand (falsy) + only_brand_neutral -> admit ONLY brand-neutral OR shared_brands rows
       (a branded episode must never leak into an unrecognized session).
     * unknown brand + not only_brand_neutral -> admin/unscoped: admit everything.
     An empty/whitespace brand normalizes to None (review L4)."""
-    rb = row_brand.strip() if isinstance(row_brand, str) else row_brand
-    b = brand.strip() if isinstance(brand, str) else brand
+    rb = row_brand.strip().lower() if isinstance(row_brand, str) else row_brand
+    b = brand.strip().lower() if isinstance(brand, str) else brand
+    if shared_brands is None:
+        try:
+            from admission_gate import shared_brands as _load_shared
+            shared = {s.strip().lower() for s in _load_shared() if isinstance(s, str) and s.strip()}
+        except Exception:
+            shared = set()
+    else:
+        shared = {s.strip().lower() for s in shared_brands if isinstance(s, str) and s.strip()}
+    is_neutral = (not rb) or (rb in shared)
     if b:
-        return (not rb) or (rb == b)
+        return is_neutral or (rb == b)
     if only_brand_neutral:
-        return not rb
+        return is_neutral
     return True
 
 

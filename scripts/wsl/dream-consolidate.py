@@ -244,7 +244,10 @@ class Mem0Client:
         # requires a scope key in filters (user_id) or it 500s. threshold 0 so no canonical is dropped
         # by its cosine to the query (the request default is 0.1), and a fixed non-empty query because
         # mem0 2.1.0 rejects an empty one (HTTP 500, which this fetch would read as "no canonicals").
-        body = {"query": CANONICAL_FETCH_QUERY, "filters": {"tier": "canonical", "user_id": self.user_id},
+        body = {"query": CANONICAL_FETCH_QUERY,
+                "query_class": "canonical",
+                "allow_cross_brand": True,
+                "filters": {"tier": "canonical", "user_id": self.user_id},
                 "limit": CANONICAL_FETCH_LIMIT, "threshold": 0.0, "raw": True,
                 "hook_contract_version": SEARCH_HOOK_CONTRACT_VERSION}
         r = self.http.post(f"{self.url}/v1/memories/search", headers=self.h, json=body, timeout=10.0)
@@ -338,7 +341,7 @@ def recent_transcript_turns(path: Path, max_turns: int = TRANSCRIPT_TURNS, max_c
     if seeked and len(records) > 1:
         records = records[1:]
     turns = []
-    for line in records[-max_turns:]:
+    for line in reversed(records):
         line = line.rstrip("\r")
         if not line.strip() or len(line) > max_record:
             continue
@@ -357,8 +360,11 @@ def recent_transcript_turns(path: Path, max_turns: int = TRANSCRIPT_TURNS, max_c
                 c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
             if text:
                 turns.append(f"[{role}] {text}")
+                if len(turns) >= max_turns:
+                    break
         except (ValueError, AttributeError):
             continue
+    turns.reverse()
     if not turns:
         return None
     joined = _redact("\n\n".join(turns)) or ""
@@ -543,7 +549,7 @@ def store_judge_prompt(workspace: str, shorten: list[dict], migrate: list[dict],
     """
     budget = ""
     if isinstance(lines, int) and isinstance(line_trigger, int) and isinstance(line_target, int):
-        if lines > line_trigger:
+        if lines >= line_trigger:
             budget = (f"\nLine budget: this store's index is {lines} lines against a line trigger of "
                       f"{line_trigger} and a target of {line_target}; lines past 200 are not injected at all. "
                       f"The store is OVER its line trigger, so MIGRATE is the preferred verdict for a pullable "
@@ -1238,6 +1244,8 @@ class Dream:
             # compare; both stay fresh on the six nights without insights (promotion still writes).
             self.save_phase("gather", {"signals": [], "skipped": "weekly insight cadence", "dry_run": self.dry})
             self._wait_for_embedder()
+            if not self.dry:
+                self._replay_spool()
             drift_before = self.drift_snapshot("before")
         else:
             # ---- phase 2: gather (store-fed on the authority; local transcripts appended when present)

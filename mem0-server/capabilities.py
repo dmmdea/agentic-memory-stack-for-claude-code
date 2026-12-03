@@ -459,7 +459,9 @@ def _codex_auth_state(jl):
         import anthropic_judge
         if anthropic_judge.provider() == "anthropic":
             h = anthropic_judge.health()
-            return "alive" if (h.get("key_present") and h.get("sdk")) else "dead"
+            if not (h.get("key_present") and h.get("sdk")):
+                return "dead"
+            return "alive" if h.get("ok", True) else "degraded"
     except Exception:  # noqa: BLE001 (a health row must never raise)
         pass
     # V1 keeps this honest and simple: a fresh dream ran end-to-end, therefore

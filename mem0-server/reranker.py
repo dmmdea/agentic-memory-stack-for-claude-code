@@ -167,18 +167,31 @@ def rerank(query: str, results: list[dict], text_key: str = "memory", *,
             with _failure_lock:
                 rerank_stats["cold_retry_total"] += 1
             body = _post_rerank(query, docs, retry_s)
+        if not isinstance(body, dict):
+            raise ValueError(f"reranker returned non-object JSON: {type(body).__name__}")
         items = body.get("results") or body.get("data") or []
+        if not isinstance(items, list):
+            raise ValueError(f"reranker results not a list: {type(items).__name__}")
         # llama-server returns [{"index": int, "relevance_score": float}, ...]
-        ordered = sorted(items, key=lambda x: float(x.get("relevance_score", 0.0)), reverse=True)
+        ordered = sorted(
+            (x for x in items if isinstance(x, dict)),
+            key=lambda x: float(x.get("relevance_score", 0.0)),
+            reverse=True,
+        )
         out = []
         for it in ordered:
-            idx = int(it.get("index", -1))
+            raw_idx = it.get("index", -1)
+            idx = int(raw_idx) if raw_idx is not None else -1
             if 0 <= idx < len(results):
                 clone = dict(results[idx])
                 clone["rerank_score"] = float(it.get("relevance_score", 0.0))
                 out.append(clone)
         # Append any results the reranker didn't touch (defensive)
-        seen = {id(results[int(it.get("index", -1))]) for it in ordered if 0 <= int(it.get("index", -1)) < len(results)}
+        seen = {
+            id(results[int(it.get("index"))])
+            for it in ordered
+            if it.get("index") is not None and 0 <= int(it.get("index")) < len(results)
+        }
         for r in results:
             if id(r) not in seen:
                 out.append(r)
@@ -189,7 +202,7 @@ def rerank(query: str, results: list[dict], text_key: str = "memory", *,
         if status_out is not None:
             status_out["status"] = "ok-after-cold-retry" if cold_retried else "ran"
         return out
-    except (httpx.HTTPError, ValueError, KeyError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
         with _failure_lock:
             rerank_stats["consecutive_rerank_failures"] += 1
             rerank_stats["fail_total"] += 1

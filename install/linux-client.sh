@@ -323,8 +323,16 @@ CAPTURE_FILES="memory-common.ps1 l1a-extract.ps1 stop-extract.ps1 sessionstart-c
 ams_capture_prereqs() {   # prints what is missing; empty output means ready
     local missing=""
     command -v pwsh >/dev/null 2>&1 || missing="$missing pwsh"
-    command -v codex >/dev/null 2>&1 || missing="$missing codex"
-    [ -r "$HOME/.codex/auth.json" ] || missing="$missing ~/.codex/auth.json"
+    local jp="${MEM0_JUDGE_PROVIDER:-}"
+    if [ -z "$jp" ] && [ -r "$MEM0_DIR/stack.env" ]; then
+        jp="$(awk -F= '/^[[:space:]]*MEM0_JUDGE_PROVIDER=/{v=$2; gsub(/^[ \t"'\'']+|[ \t"'\''\r]+$/,"",v); print v; exit}' "$MEM0_DIR/stack.env")"
+    fi
+    if [ "$jp" = "anthropic" ]; then
+        [ -r "$MEM0_DIR/anthropic-key" ] || [ -n "${ANTHROPIC_API_KEY:-}" ] || missing="$missing ~/.mem0/anthropic-key"
+    else
+        command -v codex >/dev/null 2>&1 || missing="$missing codex"
+        [ -r "$HOME/.codex/auth.json" ] || missing="$missing ~/.codex/auth.json"
+    fi
     printf '%s' "$missing"
 }
 
@@ -350,12 +358,11 @@ elif plan "deploy $CAPTURE_FILES to $SCRIPTS_DIR with the tenant resolved, and r
     done
     # The store hooks are re-registered here only when this box also joined the store; capture
     # stands on its own, so a thin client can contribute to the corpus without a local store.
-    HOOK_ARGS="--settings $CLAUDE_DIR/settings.json --pwsh $(command -v pwsh) --capture-dir $SCRIPTS_DIR"
+    HOOK_ARGS=(--settings "$CLAUDE_DIR/settings.json" --pwsh "$(command -v pwsh)" --capture-dir "$SCRIPTS_DIR")
     if [ -n "$AMS_HUB" ]; then
-        HOOK_ARGS="$HOOK_ARGS --binary $AMS_BIN_DIR/ams-store --hub-host $(ams_hub_host)"
+        HOOK_ARGS+=(--binary "$AMS_BIN_DIR/ams-store" --hub-host "$(ams_hub_host)")
     fi
-    # shellcheck disable=SC2086
-    "$PY" "$REPO_ROOT/claude-config/register-ams-hooks.py" $HOOK_ARGS || fail "registering the capture hooks failed"
+    "$PY" "$REPO_ROOT/claude-config/register-ams-hooks.py" "${HOOK_ARGS[@]}" || fail "registering the capture hooks failed"
     echo "    codex: $(codex --version 2>/dev/null | head -n1)"
 fi
 

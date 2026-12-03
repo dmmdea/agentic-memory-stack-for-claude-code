@@ -20,10 +20,15 @@ func ProcessAlive(pid int, startUnix int64) bool {
 	if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); err != nil {
 		return false
 	}
+	state, got, ok := procStat(pid)
+	if ok && (state == "Z" || state == "X") {
+		// Zombie/dead processes still exist in /proc until reaped, but they can no longer
+		// hold or release the lock.
+		return false
+	}
 	if startUnix == 0 {
 		return true
 	}
-	got, ok := procStartUnix(pid)
 	if !ok {
 		return true
 	}
@@ -63,9 +68,14 @@ func StartTimeUnix(pid int) int64 {
 const clockTicks = 100
 
 func procStartUnix(pid int) (int64, bool) {
+	_, start, ok := procStat(pid)
+	return start, ok
+}
+
+func procStat(pid int) (string, int64, bool) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return 0, false
+		return "", 0, false
 	}
 	s := string(b)
 	// The comm field is parenthesised and may itself contain spaces and parentheses, so
@@ -73,23 +83,23 @@ func procStartUnix(pid int) (int64, bool) {
 	// misreads every process whose name has a space in it.
 	close := strings.LastIndex(s, ")")
 	if close < 0 || close+2 >= len(s) {
-		return 0, false
+		return "", 0, false
 	}
 	fields := strings.Fields(s[close+2:])
-	// After comm, field 3 is state; starttime is field 22 overall, i.e. index 19 here.
+	// After comm, field 3 is state (index 0); starttime is field 22 overall, i.e. index 19 here.
 	const startIdx = 19
 	if len(fields) <= startIdx {
-		return 0, false
+		return "", 0, false
 	}
 	ticks, err := strconv.ParseInt(fields[startIdx], 10, 64)
 	if err != nil {
-		return 0, false
+		return "", 0, false
 	}
 	btime, ok := bootTimeUnix()
 	if !ok {
-		return 0, false
+		return "", 0, false
 	}
-	return btime + ticks/clockTicks, true
+	return fields[0], btime + ticks/clockTicks, true
 }
 
 func bootTimeUnix() (int64, bool) {

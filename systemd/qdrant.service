@@ -4,6 +4,7 @@ After=default.target
 
 [Service]
 Type=simple
+UMask=0077
 WorkingDirectory=%h/qdrant-server
 ExecStart=%h/qdrant-server/qdrant --config-path %h/qdrant-server/config/config.yaml
 Restart=on-failure

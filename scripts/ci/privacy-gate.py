@@ -43,7 +43,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CONFIG_PATH = HERE / "privacy-gate.json"
 DIGESTS_PATH = HERE / "privacy-digests.txt"
-EXEMPT_NAMES = {"privacy-digests.txt"}
+EXEMPT_PATHS = {"scripts/ci/privacy-digests.txt"}
 
 _RUN = re.compile(r"[A-Za-z0-9]+")
 _PIECE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
@@ -226,9 +226,9 @@ def run(root, rng, no_tree):
         notes.append("NOTE: digest list is empty: digest layer has nothing to match")
     if not no_tree:
         for rel in tracked_files(root):
-            if Path(rel).name in EXEMPT_NAMES:
-                continue
             posix = rel.replace("\\", "/")
+            if posix in EXEMPT_PATHS:
+                continue
             # A flagged path component is masked in every label: CI logs of a public repo are
             # public, so the gate must not print the very name it objects to.
             parts, flagged = [], False

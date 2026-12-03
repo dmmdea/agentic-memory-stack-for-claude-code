@@ -82,7 +82,7 @@ _SECRET_PATTERNS = tuple(
         # Prefix-tolerant `<vendor>_<keyword> = <value>` assignment, quoted or bare.
         (r"(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)"
          r"[ \t]*[:=][ \t]*)"
-         r"(?:[\"'](?:\\.|[^\\\r\n]){4,200}[\"']|[\"'](?:\\.|[^\"'\\\r\n]){4,200}"
+         r"(?:\"(?:\\.|[^\"\\\r\n]){4,200}\"|'(?:\\.|[^'\\\r\n]){4,200}'|[\"'](?:\\.|[^\"'\\\r\n]){4,200}"
          r"|(?=[^\s\"'\r\n]{4})(?:[^\s\"'\r\n]{16,200}|[^\s\"'\r\n]{0,200}[0-9][^\s\"'\r\n]{0,200}))",
          r"\1[REDACTED]"),
         # W5 T6.2: JSON-quoted-key assignment (`{"api_key": "..."}`) — the
@@ -93,7 +93,7 @@ _SECRET_PATTERNS = tuple(
         # a pinned must-keep) — the >=16-chars-alone arm of the bare rule
         # would eat it. A digit-less JSON password is missed BY DESIGN and
         # the fixture pins both sides.
-        (r"(?i)([\"'][A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[\"']"
+        (r"(?i)([\"'][A-Za-z0-9_-]{0,64}(?:api[_-]?key|token|password|passwd|secret)[\"']"
          r"[ \t]*:[ \t]*[\"'])([^\"'\r\n]{0,200}[0-9][^\"'\r\n]{0,200})([\"'])",
          r"\1[REDACTED]\3"),
         # A labelled value line: `Value: <32+ alnum>` / `- Key: `<hex>``. This is the corpus shape
@@ -196,13 +196,18 @@ REDACTION_MARKER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
 
 def introduces_redaction_marker(new_text: Optional[str], stored_text: Optional[str]) -> bool:
     """True when applying `new_text` would replace a stored credential-shaped span with a redaction
-    placeholder: `new_text` carries a placeholder, and `stored_text` carries none but holds a span
-    `redact_secrets` would mask. That is the shape of an edit built from a masked search result. A
-    stored text with nothing to mask, one that already carries a placeholder, or a missing record is
-    never flagged, so a memory that only talks about redaction updates normally."""
-    if not isinstance(new_text, str) or not REDACTION_MARKER_RE.search(new_text):
+    placeholder: `new_text` introduces strictly more redaction placeholders than `stored_text`
+    already carried, and `stored_text` holds a span `redact_secrets` would mask. That is the shape
+    of an edit built from a masked search result (including when `stored_text` already mentioned
+    `[REDACTED]` alongside a second live secret). A stored text with nothing to mask or a missing
+    record is never flagged, so a memory that only talks about redaction updates normally."""
+    if not isinstance(new_text, str) or not isinstance(stored_text, str):
         return False
-    if not isinstance(stored_text, str) or REDACTION_MARKER_RE.search(stored_text):
+    new_count = len(REDACTION_MARKER_RE.findall(new_text))
+    if new_count == 0:
+        return False
+    stored_count = len(REDACTION_MARKER_RE.findall(stored_text))
+    if new_count <= stored_count:
         return False
     return redact_secrets(stored_text) != stored_text
 

@@ -472,3 +472,19 @@ def test_replay_keeps_the_placeholder_literal_once_and_no_other_token():
 def test_the_linux_client_substitution_leaves_no_sentinel_in_replay_ops():
     deployed = MOD_PATH.read_text(encoding="utf-8").replace(_SENTINEL, "someuser")
     assert not any(tok in deployed for tok in _TOKENS)
+
+
+def test_canonize_op_shell_quotes_metacharacters_over_ssh(ro, tmp_path, monkeypatch):
+    import shlex
+    apply_home(monkeypatch, tmp_path); (tmp_path / ".mem0").mkdir()
+    (tmp_path / ".mem0" / "replica.env").write_text("BRAIN_SSH='fakebrain'\n", encoding="utf-8")
+    calls = []
+    class P:
+        returncode = 0; stdout = "ok\n"; stderr = ""
+    monkeypatch.setattr(ro.subprocess, "run", lambda argv, **kw: (calls.append(argv) or P()))
+    poison = "why; $(touch /tmp/pwn) `id`"
+    ro.dispatch("canonize", {"argv": ["m1", poison]})
+    remote_tokens = calls[0][6:]
+    # OpenSSH concatenates remote argv with spaces and hands to the remote shell;
+    # parsing that joined command must recover the exact literal argument without splitting.
+    assert shlex.split(" ".join(remote_tokens)) == ["bash", "~/apps/mem0-scripts/ams-canonize.sh", "m1", poison]

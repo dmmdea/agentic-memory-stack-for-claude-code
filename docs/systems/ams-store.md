@@ -19,10 +19,11 @@ register rows P3-* / P4-* / P5-*.
 
 ## Status
 
-**Engines implemented; every verb is real.** There are no stubs left: `derive`,
-`harvest`, `lint`, `gate`, `sync`, `sync --watch`, `lock` and the hub-only
-`judge-apply` all do their work. Phase 3 is code complete and waits on the hub
-(P3-3) and the seed (P3-4) before it runs a fleet.
+**Shipped across Windows PCs, Linux authority, and Linux clients.** Every verb is implemented
+and active in production: `derive`, `harvest`, `lint`, `gate`, `sync`, `sync --watch`, `lock`,
+and the hub-only `judge-apply`. `dream-consolidate.py` emits the nightly plan file validated
+against `docs/schemas/judge-plan.schema.json`, and `ams-step-store-judge.service` applies it on
+the authority hub via `scripts/wsl/ams-store-judge-apply.sh`.
 
 What that covers: store enumeration (fail-closed, reparse-point/junction dedup,
 OS-gated case folding); the atomic writer; `gitx` as the single git surface, with
@@ -40,14 +41,10 @@ disconnected seam compiles, ships and passes every unit test while the verb
 silently degrades (`gate.Options{Floor: nil}` prints the same advisory block and
 never rewrites a thing).
 
-Open for Phase 4, deliberately: the floor's engage threshold stays on the legacy
-hysteresis as the DEFAULT of `--engage-at` (the flip is a change of that default,
-not an edit to the floor), `<STATE_ROOT>/role` is not seeded on any machine, and
-`dream-consolidate.py` does not emit a plan file yet. **Since 1.25.0 the Windows
-installer wires the binary in** (register P4-1a; see *Release assets and install*
-below): it installs the release asset, writes the hub transport, registers the
-gate and sync hooks, spawns the watcher and retires the PowerShell nightly. The
-Linux installers follow (P4-1b for the hub, P4-3 for the thin client).
+**Installers wired across all platforms:** `install/2-windows-config.ps1`, `install/linux-authority.sh`,
+and `install/linux-client.sh` fetch and SHA-256-verify the matching release asset from GitHub Releases,
+configure the hub transport and `<STATE_ROOT>/role`, register the `gate` and `sync` hooks, and spawn
+the watcher (`sync --watch`). See *Release assets and install* below for asset naming and verification.
 
 ## Why Go, not the PowerShell library
 

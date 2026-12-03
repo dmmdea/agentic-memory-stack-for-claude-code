@@ -60,7 +60,10 @@ func (rc resolveContext) oursWins() (bool, string) {
 	case rc.oursCommit.Unix != rc.theirsCommit.Unix:
 		return rc.oursCommit.Unix > rc.theirsCommit.Unix, TiebreakCommitTime
 	}
-	return rc.oursCommit.Machine > rc.theirsCommit.Machine, TiebreakMachineID
+	if rc.oursCommit.Machine != rc.theirsCommit.Machine {
+		return rc.oursCommit.Machine > rc.theirsCommit.Machine, TiebreakMachineID
+	}
+	return rc.oursCommit.OID > rc.theirsCommit.OID, TiebreakMachineID
 }
 
 func (rc resolveContext) winnerLoser(oursWon bool) (winner, loser string) {

@@ -142,7 +142,7 @@ The hook never blocks the prompt: the daemon path has an 8 s internal budget and
 
 - **Brand isolation is fail-closed** at both the server gate and the client `Select-AdmittedMemoryResults` guard: an unknown-brand session receives only brand-neutral rows, never another brand's memory.
 - **Tier allowlist on the injected path** — only `stable` + `evidence` surface in the per-prompt bundle; `canonical` and `insight` never echo through it. Locked ground truth reaches an agent only through the deliberate `memory_recall` channel.
-- **No secrets to redact here** — redaction happens upstream at capture ([`./memory-capture.md`](./memory-capture.md)); retrieval only ever returns already-scrubbed stored text.
+- **Read-path credential masking** — capture redacts upstream ([`./memory-capture.md`](./memory-capture.md)), and the server's search, bundle, list, and `?mask=true` detail routes mask credential-shaped spans again on read (`redacted: true`; `MEM0_READ_REDACT=0` disables it) so secrets that bypassed capture still never reach a model.
 - **Operator-neutral** — brand is resolved from session context, never hard-coded, and the retrieval path opens no LAN listener (mem0 and the embedder are reached on loopback).
 
 ## Observability and debugging

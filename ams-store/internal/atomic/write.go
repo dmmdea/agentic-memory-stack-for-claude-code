@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/dmmdea/agentic-memory-stack-for-claude-code/ams-store/internal/store"
@@ -40,9 +42,30 @@ func Write(path, text string) error { return WriteBytes(path, []byte(text)) }
 
 // WriteBytes is Write for bytes.
 func WriteBytes(path string, data []byte) error {
-	tmp := path + store.TempSuffix
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*"+store.TempSuffix)
+	if err != nil {
+		return fmt.Errorf("create temp beside %s: %w", path, err)
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp %s: %w", tmp, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("sync temp %s: %w", tmp, err)
+		}
+	}
+	if err := f.Chmod(0o644); err != nil {
+		// Best-effort on filesystems without POSIX mode bits; non-fatal.
+		_ = err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp %s: %w", tmp, err)
 	}
 	if err := swap(tmp, path); err != nil {
 		// Best effort: the error being returned is the one that matters, but a leftover

@@ -22,7 +22,7 @@ set -euo pipefail
 src="$HOME/.mem0/backups"
 dst="${MEM0_PCLOUD_DIR:-}"
 if [ -z "$dst" ] && [ -f "$HOME/.mem0/stack.env" ]; then
-    dst="$(sed -n 's/^MEM0_PCLOUD_DIR=//p' "$HOME/.mem0/stack.env" | head -n1)"
+    dst="$(sed -n 's/^MEM0_PCLOUD_DIR=//p' "$HOME/.mem0/stack.env" | head -n1 | tr -d '\r' | sed -e 's/^[[:space:]"'\'']*//' -e 's/[[:space:]"'\'']*$//')"
 fi
 [ -n "$dst" ] || dst="$HOME/pCloudDrive/memory-backups/$(hostname)"
 max_age_h="${AMS_PCLOUD_MAX_AGE_H:-26}"
@@ -77,7 +77,10 @@ copy_one() {  # <file>
     local f="$1" b
     b="$(basename "$f")"
     if [ ! -f "$dst/$b" ] || ! cmp -s "$f" "$dst/$b"; then
-        cp -f "$f" "$dst/.$b.tmp" && mv -f "$dst/.$b.tmp" "$dst/$b"
+        if ! cp -f "$f" "$dst/.$b.tmp" || ! mv -f "$dst/.$b.tmp" "$dst/$b"; then
+            rm -f "$dst/.$b.tmp"
+            refuse copy-failed "{\"file\":\"$b\"}" "failed to copy $b to $dst" 6
+        fi
     fi
     if [ "$(stat -c %s "$f")" != "$(stat -c %s "$dst/$b")" ]; then
         refuse copy-size-mismatch "{\"file\":\"$b\"}" "size of $b in the cloud differs from the local copy - manifest not copied, nothing pruned" 6

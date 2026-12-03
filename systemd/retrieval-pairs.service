@@ -7,6 +7,7 @@ Description=Weekly judged retrieval-pairs sweep (co-retrieval supersession candi
 After=network-online.target contradiction-sweep.service
 
 [Service]
+UMask=0077
 Type=oneshot
 # The judged retrieval-pairs mode.
 # Judges the SUPERSESSION question (the HIDE decision, evidence-sweep

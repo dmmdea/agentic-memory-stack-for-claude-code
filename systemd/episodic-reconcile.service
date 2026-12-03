@@ -3,6 +3,7 @@ Description=v0.27.4 R5: weekly episodic-ledger reconciliation (drift detection â
 After=network-online.target
 
 [Service]
+UMask=0077
 Type=oneshot
 # Drift detection is READ-ONLY by construction (the SQLite ledger is opened mode=ro; orphaned links
 # are reported, never deleted). WP-4: the run also sets in_progress episodes untouched for 7 days to

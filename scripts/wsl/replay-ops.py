@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import uuid
@@ -67,6 +68,10 @@ def _resolve_tenant(user_id):
     env = (os.environ.get("MEM0_DEFAULT_USER_ID") or "").strip()
     if env:
         return env
+    env_default = (os.environ.get("MEM0_DEFAULT_USER_ID") or "").strip()
+    if env_default:
+        return env_default
+    wsl_user = None
     try:
         lines = (Path.home() / ".mem0" / "stack.env").read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -76,11 +81,13 @@ def _resolve_tenant(user_id):
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        if key.strip() == "MEM0_WSL_USER":
-            val = val.strip().strip("\"'").strip()
-            if val:
-                return val
-    return user_id
+        k = key.strip()
+        val = val.strip().strip("\"'").strip()
+        if k == "MEM0_DEFAULT_USER_ID" and val:
+            return val
+        if k == "MEM0_WSL_USER" and val and wsl_user is None:
+            wsl_user = val
+    return wsl_user or user_id
 _MUTATION_ORDER = 1  # adds sort before everything else
 _ADD_ORDER = 0
 
@@ -123,8 +130,9 @@ def _dispatch_canonize(args: dict) -> _StubResponse:
     if not alias:
         raise ValueError("canonize: ~/.mem0/replica.env has no BRAIN_SSH")
     argv = [str(a) for a in (args.get("argv") or [])]
+    quoted_argv = [shlex.quote(a) for a in argv]
     p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias,
-                        "bash", "~/apps/mem0-scripts/ams-canonize.sh", *argv],
+                        "bash", "~/apps/mem0-scripts/ams-canonize.sh", *quoted_argv],
                        capture_output=True, text=True, timeout=90)
     if p.returncode == 255:
         raise TransientSSH(p.stderr[-300:])
@@ -148,7 +156,8 @@ def dispatch(op: str, args: dict) -> httpx.Response:
     h = _headers()
     if op == "add":
         body = {"messages": args["text"], "user_id": _resolve_tenant(args.get("user_id", "__WSL_USER__")),
-                "infer": args.get("infer", False), "metadata": args.get("metadata") or {}}
+                "infer": args.get("infer", False), "metadata": args.get("metadata") or {},
+                "hook_contract_version": "17.0"}
         r = httpx.post(f"{AUTHORITY}/v1/memories", json=body, headers=h, timeout=t)
     elif op == "update":
         r = httpx.put(f"{AUTHORITY}/v1/memories/{args['memory_id']}", json={"text": args["text"]}, headers=h, timeout=t)
@@ -311,7 +320,7 @@ def replay(outbox: Path, authority: str, key: str) -> dict:
     recs.sort(key=lambda r: _ADD_ORDER if r.get("op") == "add" else _MUTATION_ORDER)  # stable: adds first
     kept = []
     ssh_down = False   # v1.23 P2-8: one ssh exit 255 parks every LATER canonize op without trying it
-    for rec in recs:
+    for idx, rec in enumerate(recs):
         k = rec.get("key") or str(uuid.uuid4())
         if k in done_keys:
             continue
@@ -358,8 +367,9 @@ def replay(outbox: Path, authority: str, key: str) -> dict:
                     "retry_after": retry_after,
                 }
                 # everything after this record stays queued, in order
-                kept.extend(recs[recs.index(rec) + 1:])
-                stats["kept"] += len(recs) - recs.index(rec) - 1
+                tail = recs[idx + 1:]
+                kept.extend(tail)
+                stats["kept"] += len(tail)
                 break
             with conflicts.open("a", encoding="utf-8") as cf:
                 cf.write(json.dumps({"op": rec["op"], "args": rec.get("args"), "key": k,
@@ -376,7 +386,9 @@ def replay(outbox: Path, authority: str, key: str) -> dict:
             kept.append(rec)   # transient — keep for next run
             stats["kept"] += 1
     if kept:
-        replaying.write_text("\n".join(json.dumps(r) for r in kept) + "\n", encoding="utf-8")
+        tmp_replaying = replaying.with_suffix(f".jsonl.{os.getpid()}.tmp")
+        tmp_replaying.write_text("\n".join(json.dumps(r) for r in kept) + "\n", encoding="utf-8")
+        os.replace(tmp_replaying, replaying)
     else:
         replaying.unlink(missing_ok=True)
     # AMS-28: a non-empty conflicts file is an abandoned WRITE — surface its

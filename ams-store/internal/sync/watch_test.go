@@ -431,3 +431,36 @@ func TestWatch_EndToEndPassGoesThroughThePerPCLock(t *testing.T) {
 		t.Fatalf("syncs=%d skipped=%d: a refused lock must skip the pass", sum.Syncs, sum.Skipped)
 	}
 }
+
+// Audit regression: if the hub head changes while the per-PC lock is held, the watcher
+// must NOT advance lastHead (which would drop the remote update) and must retry on the
+// next tick once the lock is free.
+func TestWatch_HubMoveRetriedAfterLockHeld(t *testing.T) {
+	c := &fakeClock{t: time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)}
+	heads := []string{"aaa", "bbb", "bbb"}
+	lsCalls := 0
+	syncCalls := 0
+	d := baseDeps(c)
+	d.lsRemote = func(context.Context) (string, error) {
+		h := heads[min(lsCalls, len(heads)-1)]
+		lsCalls++
+		return h, nil
+	}
+	d.runSync = func(context.Context) Result {
+		syncCalls++
+		if syncCalls == 1 {
+			return Result{LockHeld: true}
+		}
+		return Result{}
+	}
+	sum, err := runWatch(context.Background(), WatchOptions{
+		IdleTimeout: 15 * time.Minute, RemoteCheckEvery: 5 * time.Minute,
+	}, d)
+	if err != nil {
+		t.Fatalf("runWatch: %v", err)
+	}
+	if sum.Skipped != 1 || sum.Syncs != 1 {
+		t.Fatalf("skipped=%d syncs=%d, want 1 skipped + 1 successful retry after LockHeld on hub move",
+			sum.Skipped, sum.Syncs)
+	}
+}

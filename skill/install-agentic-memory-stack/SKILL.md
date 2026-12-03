@@ -35,7 +35,7 @@ See `references/architecture.md` for the full data-flow + the v1.0 faithfulness 
 2. WSL2 with a Linux distro, **`mirrored` networking** (`[wsl2]\nnetworkingMode=mirrored` in `%USERPROFILE%\.wslconfig`) and **systemd enabled** (`[boot]\nsystemd=true` in `/etc/wsl.conf`).
 3. In WSL: Python 3.12+ (Ubuntu 24.04 has it; 22.04's `python3` is 3.10 and fails the check), Node 22+, curl, jq, and **llama-swap** on `:11436` on a GPU, serving the embedder of the default `egemma2` profile (EmbeddingGemma-2, needs a llama.cpp build ≥ **b11452**) and the reranker. Step by step: `install/llama-swap-setup.md`. No Ollama.
 4. **Claude Code** installed (`npm i -g @anthropic-ai/claude-code`). A subscription login (`claude /login`) is reported, not required.
-5. **Codex CLI** from npm, so the shim lands at `%USERPROFILE%\AppData\Roaming\npm\codex.cmd` (`npm i -g @openai/codex`), then `codex login` → "Sign in with ChatGPT". An API-key login is not accepted. Codex is the subagent LLM for extraction + nightly consolidation — the installer refuses to proceed without it.
+5. **LLM judge (Codex CLI or Claude API):** by default, the **Codex CLI** from npm (`npm i -g @openai/codex`, then `codex login` → "Sign in with ChatGPT"; an API-key login is not accepted). Alternatively, opt into the **Claude API** judge provider (`MEM0_JUDGE_PROVIDER=anthropic` + `~/.mem0/anthropic-key`; see [judge provider](../../docs/systems/judge-provider.md)).
 6. `git` 2.38+ for Windows.
 7. For a **replica** only: a native-Linux authority already installed, a private network that reaches it, and a file holding its API key (`README.md`, section 3b).
 
@@ -90,7 +90,7 @@ The exact YAML stanzas, downloads with checksums and verification curls are in `
 1. **Restart VS Code / Claude Code** so the new hooks + MCP server load (the installer prints this reminder).
 2. In a new session, confirm the MCP tools appear: `mcp__mem0__memory_search`, `memory_add`, `memory_promote`/`demote`, plus the episodic / goals / open-question tools.
 3. Confirm `bge-reranker-v2-m3` and the embedder are in the `support` group with `ttl: 300` (the one manual step above).
-4. Work normally. L1a extraction fires on Stop/PreCompact (10-min throttle); `[MEMORY CONTEXT]` is injected before each prompt; the dream consolidator runs nightly at 3 AM.
+4. Work normally. L1a extraction fires on Stop/PreCompact (90 s per-session throttle on the Claude API provider, 10-min box-wide throttle on the Codex provider); `[MEMORY CONTEXT]` is injected before each prompt; the dream consolidator runs nightly at 3 AM.
 
 ## Verify
 

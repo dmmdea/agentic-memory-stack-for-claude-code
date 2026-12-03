@@ -253,6 +253,7 @@ def _post_episode(client: httpx.Client, headers: dict, rec: dict, now_iso: str) 
         "brand": rec.get("brand") or "ecosystem",
         "workspace": "ai-ecosystem",
         "project": "ecosystem",
+        "hook_contract_version": "17.0",
     }
     try:
         r = client.post(f"{MEM0}/v1/episodes", json=payload, headers=headers, timeout=15.0)

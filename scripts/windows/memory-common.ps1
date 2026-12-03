@@ -1,4 +1,4 @@
-# memory-common.ps1 - shared helpers for L1a extractor + C1 consolidator
+﻿# memory-common.ps1 - shared helpers for L1a extractor + C1 consolidator
 # Windows-native PowerShell. Talks to mem0 over loopback (WSL mirrored networking).
 # Auth uses claude.cmd (Windows OAuth, works because Windows-native invocation).
 
@@ -377,7 +377,7 @@ function Add-Mem0OutboxOp {
     # dead-letter file nothing drained on a replica. Same record shape as the shim's _queue_op.
     # $script:OutboxPath is a test seam; production resolves the \\wsl.localhost path.
     param([Parameter(Mandatory)][string]$Op, [Parameter(Mandatory)][hashtable]$Args)
-    $path = if ($script:OutboxPath) { $script:OutboxPath } else { "\\wsl.localhost\$($script:Mem0WslDistro)\home\__WSL_USER__\.mem0\outbox.jsonl" }
+    $path = if ($script:OutboxPath) { $script:OutboxPath } elseif ($script:IsUnixHost) { Join-Path (Get-AmsMem0Dir) 'outbox.jsonl' } else { "\\wsl.localhost\$($script:Mem0WslDistro)\home\__WSL_USER__\.mem0\outbox.jsonl" }
     $key = [guid]::NewGuid().ToString()
     $rec = @{ op = $Op; args = $Args; queued_ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); key = $key } | ConvertTo-Json -Depth 6 -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($rec + "`n")
@@ -411,6 +411,7 @@ function Add-Mem0Memory {
     # 'queued' | 'dead-lettered' | 'retry'; 'duplicate' is 1.42.0). Inside a drain ($script:Mem0InDeadLetterDrain) this function never
     # appends to the dead-letter file itself: the drain owns the re-queue, and a poisoned record leaves.
     $script:Mem0LastPostOutcome = $null
+    $script:Mem0LastPostStatusCode = 0
     $headers = @{'X-API-Key' = $key; 'Content-Type' = 'application/json'}
     # 1.32.5: an insight add claims the consolidator's source label, which the server accepts only
     # with the service key. Read it for that case alone so an ordinary add never touches the file.
@@ -461,6 +462,7 @@ function Add-Mem0Memory {
         try {
             if ($_.Exception.Response) { $statusCode = [int]$_.Exception.Response.StatusCode }
         } catch {}
+        $script:Mem0LastPostStatusCode = $statusCode
         # (PowerShell variable names are case-insensitive: never pair $POISON with $poison.)
         $poisonCodes = @(400, 401, 413, 422)
         # 1.32.5: an insight add carries the service key, which the Outbox never stores and
@@ -519,7 +521,7 @@ function Drain-Mem0DeadLetter {
 
     $MAX_ATTEMPTS = 5
     # Status codes that will never succeed on retry — quarantine immediately
-    $POISON_CODES = @(413, 401, 422)
+    $POISON_CODES = @(400, 401, 413, 422)
 
     $dlq       = Join-Path $script:StateDir 'mem0-post-failures.jsonl'
     $quarantine = Join-Path $script:StateDir 'mem0-post-poison.jsonl'
@@ -608,26 +610,32 @@ function Drain-Mem0DeadLetter {
 
         $r = $false
         $script:Mem0LastPostOutcome = $null
+    $script:Mem0LastPostStatusCode = 0
         try {
             $r = Add-Mem0Memory -Text $textVal -Source $sourceVal -Metadata $metaHt
         } catch {}
 
         if ($r) {
             $drained++
+        } elseif ($script:Mem0LastPostOutcome -eq 'queued') {
+            # 1.43.0: Add-Mem0Memory handed this record off to the WSL Outbox (outbox.jsonl).
+            # Drop it from the Windows DLQ so the next drain does not append infinite duplicates.
+            $drained++
         } elseif ($script:Mem0LastPostOutcome -eq 'poisoned') {
             Write-MemoryLog -Component 'l1a' -Message "WARN: DLQ record poisoned on re-post (now in mem0-post-poison.jsonl, dropped from the queue)"
             $poisoned++
         } else {
             # Re-queue with incremented attempts; preserve all fields.
-            # Connection-level failures (status_code 0) do not accrue attempts — see gate above.
-            $updatedAttempts = if ($statusCode -eq 0) { $attempts } else { $attempts + 1 }
+            # Use the live retry status code when available; connection-level failures (0) do not accrue attempts.
+            $effStatus = if ($script:Mem0LastPostStatusCode -gt 0) { $script:Mem0LastPostStatusCode } else { $statusCode }
+            $updatedAttempts = if ($effStatus -eq 0) { $attempts } else { $attempts + 1 }
             $retryRec = @{
                 text        = $textVal
                 source      = $sourceVal
                 metadata    = $metaHt
                 attempts    = $updatedAttempts
                 error       = $rec.error
-                status_code = $statusCode
+                status_code = $effStatus
                 timestamp   = $rec.timestamp
             } | ConvertTo-Json -Depth 5 -Compress
             $still += $retryRec
@@ -1749,8 +1757,8 @@ function Redact-Secrets {
         @('(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{10,}', '[REDACTED_OPENAI_KEY]'),
         @('(?i)(Authorization[ \t]*:[ \t]*Bearer[ \t]+)[^\s"'']+', '$1[REDACTED]'),
         @('(?i)(Authorization[ \t]*:[ \t]*Basic[ \t]+)[^\s"'']+', '$1[REDACTED]'),
-        @('(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)(?:(?:["''](?:\\.|[^\\\r\n]){4,200}["'']|["''](?:\\.|[^"''\\\r\n]){4,200})|(?=[^\s"''\r\n]{4})(?:[^\s"''\r\n]{16,200}|[^\s"''\r\n]{0,200}[0-9][^\s"''\r\n]{0,200}))', '$1[REDACTED]'),
-        @('(?i)(["''][A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)["''][ \t]*:[ \t]*["''])([^"''\r\n]{0,200}[0-9][^"''\r\n]{0,200})(["''])', '$1[REDACTED]$3'),
+        @('(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n]){4,200}"|''(?:\\.|[^''\\\r\n]){4,200}''|["''](?:\\.|[^"''\\\r\n]){4,200}|(?=[^\s"''\r\n]{4})(?:[^\s"''\r\n]{16,200}|[^\s"''\r\n]{0,200}[0-9][^\s"''\r\n]{0,200}))', '$1[REDACTED]'),
+        @('(?i)(["''][A-Za-z0-9_-]{0,64}(?:api[_-]?key|token|password|passwd|secret)["''][ \t]*:[ \t]*["''])([^"''\r\n]{0,200}[0-9][^"''\r\n]{0,200})(["''])', '$1[REDACTED]$3'),
         @('(?im)^([ \t]*(?:[-*+][ \t]+)?(?:value|key|api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)["''\x60]?(?:[A-Za-z0-9]{32,}[A-Za-z0-9+/=_-]*|[0-9a-f][0-9a-f-]{31,})', '$1[REDACTED]'),
         @('(?-i:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36,})', '[REDACTED_GITHUB_TOKEN]'),
         @('(?-i:(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,})', '[REDACTED_GITHUB_TOKEN]'),
@@ -1806,8 +1814,8 @@ function Test-TranscriptWideRecordHead {
     # and stays skipped too.)
     param([string]$Head)
     if ([string]::IsNullOrEmpty($Head)) { return $false }
-    $pair = '"[A-Za-z_]{1,40}"\s*:\s*(?:"(?:[^"\\]|\\.){0,300}"|null|true|false|-?[0-9]{1,15})\s*,\s*'
-    return [regex]::IsMatch($Head, ('^\{\s*(?:' + $pair + '){0,12}"type"\s*:\s*"(?:user|assistant)"'))
+    $pair = '"[A-Za-z0-9_-]{1,40}"\s*:\s*(?:"(?:[^"\\]|\\.){0,300}"|null|true|false|-?[0-9]{1,15}(?:\.[0-9]+)?|\[\s*\]|\{\s*\})\s*,\s*'
+    return [regex]::IsMatch($Head, ('^\{\s*(?:' + $pair + '){0,16}"type"\s*:\s*"(?:user|assistant)"'))
 }
 
 function Get-OversizeTranscriptRecordText {
@@ -2035,7 +2043,7 @@ function Get-TranscriptRecordText {
     # A logged request payload is not a turn (Test-TranscriptTurnRecord); it starts with its type, so it
     # is dropped before the parse, which is the costly part on a large line.
     if ($Line.StartsWith('{"type":"api-request', [System.StringComparison]::Ordinal)) { return $null }
-    if ($Line -notmatch '"type"\s*:\s*"text"|"role"\s*:\s*"[A-Za-z_]+"\s*,\s*"content"\s*:\s*"') { return $null }
+    if ($Line -notmatch '"type"\s*:\s*"text"' -and -not ($Line -match '"role"\s*:\s*"(?:user|assistant)"' -and $Line -match '"content"\s*:\s*"')) { return $null }
     try {
         $obj = $Line | ConvertFrom-Json
         if (-not (Test-TranscriptTurnRecord $obj)) { return $null }
@@ -2047,6 +2055,7 @@ function Get-TranscriptRecordText {
         } else {
             ($content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join "`n"
         }
+        if ($role -eq 'user' -and $text -and $text.TrimStart().StartsWith('<task-notification>', [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
         if ($text) { return "[$role] $text" }
     } catch { }
     return $null
@@ -2105,10 +2114,18 @@ function Get-TranscriptWindowSince {
         $done = $false
         $lastTs = $null
         $recLimit = [long]$maxRecordBytes    # the byte limit of the record being read: wide once its head shows a conversation record
-        # The first few KB of the record being read, as text: from what is buffered of it, else from the current chunk.
+        # The first few KB of the record being read, as text: concatenate buffered $carry
+        # with the leading bytes of the current chunk when $carry is shorter than 4096 bytes
+        # so an oversize pasted-image line spanning a 1 MB chunk boundary is never misclassified.
         $headOf = {
             param([int]$At, [int]$Count)
-            if ($carry.Length -gt 0) { return $latin1.GetString($carry.GetBuffer(), 0, [int][Math]::Min(4096, $carry.Length)) }
+            if ($carry.Length -ge 4096) { return $latin1.GetString($carry.GetBuffer(), 0, 4096) }
+            if ($carry.Length -gt 0) {
+                $prefix = $latin1.GetString($carry.GetBuffer(), 0, [int]$carry.Length)
+                $need = [int][Math]::Min(4096 - $carry.Length, $Count - $At)
+                if ($need -gt 0) { return $prefix + $latin1.GetString($buf, $At, $need) }
+                return $prefix
+            }
             return $latin1.GetString($buf, $At, [int][Math]::Min(4096, $Count - $At))
         }
         while (-not $done -and $filePos -lt $len) {

@@ -1,4 +1,4 @@
-# L1a extractor - Windows-native PowerShell
+﻿# L1a extractor - Windows-native PowerShell
 # Spawned by stop-extract dispatcher with: -TranscriptPath <path> -EventName <Stop|PreCompact|SessionEnd>
 #   [-SessionId <the hook's session id>] [-OriginTranscriptPath <the real transcript, when -TranscriptPath is a PreCompact snapshot>]
 # Runs detached, exits 0 always (best-effort, never blocks Claude Code).
@@ -342,7 +342,16 @@ $turns
         }
     }
 
-    Write-MemoryLog -Component 'l1a' -Message '  calling codex subagent for extraction'
+    $judgeLabel = if ($provider -eq 'anthropic') { 'claude-api' } else { 'codex' }
+    $requestedModel = $script:AmCodexModelClassify
+    if ($provider -eq 'anthropic') {
+        try {
+            $js = Get-AmsJudgeSettings
+            if ($js -and $js.ModelClassify) { $requestedModel = $js.ModelClassify }
+        } catch {}
+    }
+
+    Write-MemoryLog -Component 'l1a' -Message "  calling $judgeLabel judge for extraction"
     $raw = $null
     $codexStart = Get-Date
     $lastMsgPath = ''
@@ -355,10 +364,10 @@ $turns
         $lastMsgPath = New-CodexLastMessagePath
         $raw = Invoke-CodexSubagent -Prompt $prompt -ReasoningEffort $script:CodexEffortExtractor -TimeoutSeconds 90 -Model $script:AmCodexModelClassify -LastMessagePath $lastMsgPath
     } catch {
-        Write-MemoryLog -Component 'l1a' -Message "  codex subagent failed: $_"
+        Write-MemoryLog -Component 'l1a' -Message "  $judgeLabel subagent failed: $_"
         $failOutcome = if ("$_" -like '*timed out*') { 'timeout' } else { 'exit_nonzero' }
         Write-CodexUsageLog -Component 'l1a' -Status 'error' -DurationMs ([int]((Get-Date) - $codexStart).TotalMilliseconds) `
-            -ModelRequested $script:AmCodexModelClassify -EffortRequested $script:CodexEffortExtractor -Outcome $failOutcome
+            -ModelRequested $requestedModel -EffortRequested $script:CodexEffortExtractor -Outcome $failOutcome
         Remove-CodexLastMessagePath -Path $lastMsgPath   # every exit path clears its own -o file
         if ($codexLockTaken) { Release-CodexLock }
         return 'stop'
@@ -369,9 +378,9 @@ $turns
 
     $codexHdr = Parse-CodexHeader -RawOutput $raw
     if ([string]::IsNullOrWhiteSpace($raw)) {
-        Write-MemoryLog -Component 'l1a' -Message '  codex returned empty'
+        Write-MemoryLog -Component 'l1a' -Message "  $judgeLabel returned empty"
         Write-CodexUsageLog -Component 'l1a' -Status 'error' -DurationMs $codexDurationMs -TokensUsed $codexTokens `
-            -ModelRequested $script:AmCodexModelClassify -EffortRequested $script:CodexEffortExtractor `
+            -ModelRequested $requestedModel -EffortRequested $script:CodexEffortExtractor `
             -ModelResolved $codexHdr.Model -EffortResolved $codexHdr.Effort -Outcome 'empty'
         Remove-CodexLastMessagePath -Path $lastMsgPath
         return 'stop'
@@ -388,7 +397,7 @@ $turns
         # the 5 observed parse failures never appeared among 1,990 usage rows. A failure the
         # ledger cannot count is a failure nobody fixes.
         Write-CodexUsageLog -Component 'l1a' -Status 'error' -DurationMs $codexDurationMs -TokensUsed $codexTokens `
-            -ModelRequested $script:AmCodexModelClassify -EffortRequested $script:CodexEffortExtractor `
+            -ModelRequested $requestedModel -EffortRequested $script:CodexEffortExtractor `
             -ModelResolved $codexHdr.Model -EffortResolved $codexHdr.Effort -Outcome 'parse_fail'
         return 'stop'
     }
@@ -466,12 +475,14 @@ $turns
         }
     }
     if ($facts.Count -gt 0) {
-        Write-MemoryLog -Component 'l1a' -Message "  done - extracted $($split.Evergreen.Count + $split.ShipLogs.Count) durable+shiplog ($($split.Evergreen.Count) evergreen -> mem0, $($split.ShipLogs.Count) ship-logs -> episode), posted $posted to mem0 ($newlyStored new, $alreadyStored already stored; codex ${codexDurationMs}ms, $codexTokens tokens)"
+        Write-MemoryLog -Component 'l1a' -Message "  done - extracted $($split.Evergreen.Count + $split.ShipLogs.Count) durable+shiplog ($($split.Evergreen.Count) evergreen -> mem0, $($split.ShipLogs.Count) ship-logs -> episode), posted $posted to mem0 ($newlyStored new, $alreadyStored already stored; $judgeLabel ${codexDurationMs}ms, $codexTokens tokens)"
     }
     # One usage record per run: 'empty' keeps the zero-fact case distinguishable in the ledger,
     # which is what the old early-exit reported before the episode POST was reached.
     $usageStatus = if ($facts.Count -eq 0) { 'empty' } else { 'ok' }
-    Write-CodexUsageLog -Component 'l1a' -TokensUsed ($codexTokens -as [int]) -DurationMs $codexDurationMs -Status $usageStatus -FactsPosted $posted
+    Write-CodexUsageLog -Component 'l1a' -TokensUsed ($codexTokens -as [int]) -DurationMs $codexDurationMs -Status $usageStatus -FactsPosted $posted `
+        -ModelRequested $requestedModel -EffortRequested $script:CodexEffortExtractor `
+        -ModelResolved $codexHdr.Model -EffortResolved $codexHdr.Effort -Outcome $usageStatus
     # The box-wide last-l1a stamp is written whatever the scope (the health and verifier rows read it).
     Mark-L1aThrottle -Scope $Scope -SessionKey $SessionKey
     # This window was processed; the cursor goes to where the window stopped (the whole length seen,
@@ -498,22 +509,14 @@ $turns
             # transcript file name (format: <project-dir>/<uuid>.jsonl). A PreCompact snapshot is
             # named precompact-snap-<PID>, which is not a session.
             # (PowerShell variables are case-insensitive: the local must not shadow the -SessionId parameter.)
-            $episodeSessionId = Resolve-L1aSessionId -SessionId $EpisodeSessionHint -TranscriptPath $ReadPath
+            $episodeSessionId = Resolve-L1aSessionId -SessionId $EpisodeSessionHint -TranscriptPath $sourceTranscript
 
             # brand/workspace/project: $brandInfo was resolved above from $sourceTranscript (the real
             # transcript, not a PreCompact snapshot), before the facts loop.
 
-            # Best-effort started_at: use transcript file mtime as a proxy for session start
-            $sessionStartedAt = (Get-Date).ToString('o')
-            if ($sourceTranscript -and (Test-Path $sourceTranscript)) {
-                try {
-                    $sessionStartedAt = (Get-Item $sourceTranscript).CreationTimeUtc.ToString('o')
-                } catch {}
-            }
-
             # v0.16: force-array normalization (HIGH-2 fix: Codex sometimes returns a single
             # PSCustomObject instead of a 1-element array when there is only one item.
-            # @(...) coerces: null → @(), single object → 1-element array, array → unchanged).
+            # @(...) coerces: null -> @(), single object -> 1-element array, array -> unchanged).
             $advancedGoals  = @($parsed.episode.advanced_goals  | Where-Object { $_ })
             $blockedGoals   = @($parsed.episode.blocked_goals   | Where-Object { $_ })
             $openQuestions  = @($parsed.episode.open_questions  | Where-Object { $_ })
@@ -525,6 +528,17 @@ $turns
             $endFile = if ($sourceTranscript -and (Test-Path -LiteralPath $sourceTranscript)) { $sourceTranscript } else { $ReadPath }
             $episodeEnd = Resolve-L1aEpisodeEnd -LastRecordAt $lastRecordAt -FilePath $endFile -PreviousEnd $script:L1aPrevEpisodeEnd
             $script:L1aPrevEpisodeEnd = $episodeEnd
+
+            # 1.43.0: started_at in UTC, clamped <= $episodeEnd so catch-up windows and copied transcripts
+            # never post started_at > ended_at.
+            $startedDt = $episodeEnd
+            if ($sourceTranscript -and (Test-Path -LiteralPath $sourceTranscript)) {
+                try {
+                    $cUtc = (Get-Item -LiteralPath $sourceTranscript).CreationTimeUtc
+                    if ($cUtc -le $episodeEnd) { $startedDt = $cUtc }
+                } catch {}
+            }
+            $sessionStartedAt = $startedDt.ToUniversalTime().ToString('o')
 
             $episodePayload = @{
                 session_id     = $episodeSessionId

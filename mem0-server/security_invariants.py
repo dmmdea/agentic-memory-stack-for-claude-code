@@ -214,6 +214,13 @@ METADATA_FORBIDDEN_KEYS = frozenset({
     "nli_gate_checked_at",            # W2: the NLI gate's server-side stamp is its only writer
     # 1.32.4: the supersede door's own keys (supersession.SUPERSEDE_KEYS); no PATCH actor lists them.
     "superseded_at", "superseded_via", "partially_superseded_by",
+    # 1.43.0: core payload, media, retirement, mojibake, and intent keys must not be
+    # overwritten through the generic metadata PATCH (stamp-retired-v013 retains retired_at).
+    "retired_at", "data", "memory", "hash", "text_lemmatized",
+    "user_id", "agent_id", "run_id", "actor_id", "role",
+    "media", "media_embedded", "mojibake_ok",
+    "_canonical_intent", "_insight_intent", "_stable_intent",
+    "canonical_intent", "insight_intent", "stable_intent",
 })
 
 # Legacy server-flow actors, each scoped to the EXACT forbidden keys it may write, so a forbidden
@@ -395,6 +402,8 @@ def _check_and_record_nonce_locked(nonce: str, ts: str) -> bool:
                 entry_dt = _dt.datetime.fromisoformat(entry_ts_str.replace("Z", "+00:00"))
             except (ValueError, AttributeError):
                 continue  # malformed entry — drop it
+            if entry_dt.tzinfo is None:
+                continue  # naive timestamp — drop it rather than TypeError
             if entry_dt < cutoff_dt:
                 continue  # GC: drop ancient entries
             if entry.get("nonce") == nonce:
@@ -463,6 +472,14 @@ def fetch_current_tier(client, collection_name: str, memory_id: str):
             with_vectors=False,
         )
     except Exception as e:
+        # 1.43.0: Qdrant 400 on a malformed/non-UUID point id is a client error, not an
+        # outage — returning 503 would poison the MCP offline outbox with an un-satisfiable write.
+        status_code = getattr(e, "status_code", None)
+        if isinstance(status_code, int) and 400 <= status_code < 500:
+            raise HTTPException(
+                400,
+                f"invalid memory_id={memory_id!r} (store rejected with HTTP {status_code})",
+            ) from e
         # AMS-21: connectivity error → REFUSE the mutation (fail-closed).
         raise HTTPException(
             503,
@@ -570,6 +587,11 @@ def validate_hmac_user_direct(
         raise HTTPException(
             400,
             f"X-User-Direct-Ts not parseable as ISO 8601: {x_user_direct_ts!r}",
+        )
+    if ts_dt.tzinfo is None:
+        raise HTTPException(
+            400,
+            f"X-User-Direct-Ts must include a timezone offset (e.g. Z or +00:00): {x_user_direct_ts!r}",
         )
     skew = abs((_dt.datetime.now(_dt.timezone.utc) - ts_dt).total_seconds())
     if skew > CANONICAL_TOKEN_MAX_SKEW_S:

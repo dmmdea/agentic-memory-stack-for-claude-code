@@ -108,7 +108,11 @@ fi
 
 # --- 4. Promote ---
 echo "[4/6] Promoting restore DB to production..."
-cp "$RESTORE_DB" "$MEM0_DB"
+# 1.43.0: remove stale -wal/-shm sidecars BEFORE replacing the live DB (foreign WAL replay
+# against a promoted snapshot corrupts the DB, same guard as stack-restore.sh) and swap atomically.
+rm -f "${MEM0_DB}-wal" "${MEM0_DB}-shm"
+cp "$RESTORE_DB" "${MEM0_DB}.promote.tmp"
+mv -f "${MEM0_DB}.promote.tmp" "$MEM0_DB"
 echo "  $RESTORE_DB -> $MEM0_DB"
 
 # --- 5. Restart services ---
@@ -119,8 +123,8 @@ sleep 3
 
 # --- 6. Health check ---
 echo "[6/6] Health check..."
-HC=$(curl -sf "$MEM0_URL/health" -H "X-API-Key: $(cat $MEM0_DIR/api-key 2>/dev/null)" 2>&1) || true
-if echo "$HC" | grep -q '"status"'; then
+HC=$(curl -sf "$MEM0_URL/health" -H "X-API-Key: $(cat "$MEM0_DIR/api-key" 2>/dev/null)" 2>&1) || true
+if printf '%s' "$HC" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") is True else 1)' 2>/dev/null; then
     echo "  health: OK ($HC)"
 else
     echo "  WARNING: health check inconclusive: $HC"
@@ -132,20 +136,21 @@ echo "[7/6] Writing production-restore ledger entry..."
 # MEM-16: append unconditionally — a fresh month's segment won't exist yet and
 # the old "-f or skip" guard would silently drop the restore audit event.
 if [[ -d "$MEM0_DIR" ]]; then
-    LEDGER_ENTRY=$(python3 -c "
-import json, datetime
+    LEDGER_ENTRY=$(python3 - "$(basename "$RESTORE_DB")" "$(basename "$BACKUP_PATH" 2>/dev/null || echo none)" "$PROMOTE_TS" "${SNAPSHOT_TS:-unknown}" <<'PY' 2>/dev/null || echo '{}'
+import json, datetime, sys
 entry = {
     'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     'event': 'production-restore',
     'actor': 'stack-promote.sh',
-    'restore_db': '$(basename $RESTORE_DB)',
-    'backup_path': '$(basename $BACKUP_PATH 2>/dev/null || echo none)',
-    'promote_ts': '$PROMOTE_TS',
-    'snapshot_ts': '${SNAPSHOT_TS:-unknown}',
+    'restore_db': sys.argv[1],
+    'backup_path': sys.argv[2],
+    'promote_ts': sys.argv[3],
+    'snapshot_ts': sys.argv[4],
     'reason': 'H10: safe episodic.db promotion via stack-promote.sh',
 }
 print(json.dumps(entry))
-" 2>/dev/null || echo '{}')
+PY
+)
     echo "$LEDGER_ENTRY" >> "$LEDGER"
     echo "  ledger entry appended"
 else

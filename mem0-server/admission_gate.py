@@ -348,6 +348,9 @@ def _brand_coherence_floor_from_env() -> Optional[float]:
     return val
 
 
+import threading as _threading
+
+_ADMISSION_LOG_LOCK = _threading.Lock()
 _stack_env_cache: dict = {}
 
 
@@ -361,8 +364,10 @@ def _stack_env_value(key: str) -> Optional[str]:
         st = path.stat()
     except OSError:
         return None
+    global _stack_env_cache
     stamp = (str(path), st.st_mtime_ns, st.st_size)
-    if _stack_env_cache.get("stamp") != stamp:
+    cur = _stack_env_cache
+    if cur.get("stamp") != stamp:
         kv: dict = {}
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -372,9 +377,9 @@ def _stack_env_value(key: str) -> Optional[str]:
                     kv.setdefault(k.strip(), v.strip())
         except OSError:
             return None
-        _stack_env_cache["stamp"] = stamp
-        _stack_env_cache["kv"] = kv
-    return _stack_env_cache["kv"].get(key)
+        cur = {"stamp": stamp, "kv": kv}
+        _stack_env_cache = cur
+    return cur["kv"].get(key)
 
 
 _brand_map_cache: dict = {}
@@ -397,8 +402,10 @@ def _map_shared_brands() -> tuple[str, ...]:
         st = path.stat()
     except OSError:
         return ()
+    global _brand_map_cache
     stamp = (str(path), st.st_mtime_ns, st.st_size)
-    if _brand_map_cache.get("stamp") != stamp:
+    cur = _brand_map_cache
+    if cur.get("stamp") != stamp:
         found: tuple[str, ...] = ()
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -407,9 +414,9 @@ def _map_shared_brands() -> tuple[str, ...]:
                 found = tuple(str(b).strip().lower() for b in listed if isinstance(b, str) and b.strip())
         except (OSError, ValueError):
             log.warning("brand map %s is unreadable or malformed; its shared_brands are ignored", path)
-        _brand_map_cache["stamp"] = stamp
-        _brand_map_cache["value"] = found
-    return _brand_map_cache["value"]
+        cur = {"stamp": stamp, "value": found}
+        _brand_map_cache = cur
+    return cur["value"]
 
 
 def _shared_brands_from_env() -> tuple[str, ...]:
@@ -487,21 +494,19 @@ def log_rejected(memory_id: str, reason: str, layer: str, target_path: Optional[
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         # Rotate at 10MB — move to .1 through .5, drop .5 if it exists
-        # (mirrors the retrieval-log rotation in app.py).
-        # v0.20 Phase E (L11): unlink the DST (.5) before renaming .4 into it —
-        # the old code unlinked SRC (.4) at i==5, so .4 vanished each cycle and
-        # .5 never existed. Windows-rename-safe by induction: dst is always
-        # vacated before each rename.
-        if target_path.exists() and target_path.stat().st_size > 10 * 1024 * 1024:
-            for i in range(5, 0, -1):
-                src = target_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else target_path
-                dst = target_path.with_suffix(f".jsonl.{i}")
-                if i == 5:
-                    dst.unlink(missing_ok=True)
-                if src.exists():
-                    src.rename(dst)
-        with target_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        # (mirrors the retrieval-log rotation in app.py). Serialized across
+        # FastAPI worker threads so concurrent requests never race on rename().
+        with _ADMISSION_LOG_LOCK:
+            if target_path.exists() and target_path.stat().st_size > 10 * 1024 * 1024:
+                for i in range(5, 0, -1):
+                    src = target_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else target_path
+                    dst = target_path.with_suffix(f".jsonl.{i}")
+                    if i == 5:
+                        dst.unlink(missing_ok=True)
+                    if src.exists():
+                        src.rename(dst)
+            with target_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
     except (OSError, NotImplementedError):
         log.warning("admission rejection logging failed (non-fatal)", exc_info=True)
         return

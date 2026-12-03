@@ -195,8 +195,7 @@ def main():
     seen, log_days = retrieved_ids() if mode != "off" else (set(), 0.0)
     use_never_retrieved = log_days >= RETRIEVAL_LOG_MIN_DAYS
     REPORT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT.unlink(missing_ok=True)
-    # Preflight: confirm both backends are reachable
+    # Preflight: confirm both backends are reachable (before touching REPORT)
     try:
         with httpx.Client(timeout=5.0) as probe:
             probe.get(f"{QDRANT}/readyz").raise_for_status()
@@ -204,7 +203,10 @@ def main():
     except (httpx.HTTPError, httpx.ConnectError, OSError) as e:
         _ledger({"event": "decay-scan-skip", "actor": "decay-scan", "reason": f"backend unreachable: {type(e).__name__}: {str(e)[:120]}"})
         print(f"decay-scan: SKIP - backend unreachable ({e})", flush=True)
+        _write_outcome({"deleted_temporal": 0, "flagged": 0, "retired": 0, "would_retire": 0, "skipped": "backend-unreachable"})
         return 0
+    if mode != "live":
+        REPORT.unlink(missing_ok=True)
     try:
         with httpx.Client(headers=H, timeout=15.0) as c, REPORT.open("a", encoding="utf-8") as report:
             for p in scroll_all():
@@ -216,6 +218,8 @@ def main():
                     if exp:
                         try:
                             exp_dt = dt.datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                            if exp_dt.tzinfo is None:
+                                exp_dt = exp_dt.replace(tzinfo=dt.timezone.utc)
                             if exp_dt < now:
                                 r = c.delete(f"{MEM0}/v1/memories/{mid}")
                                 if r.status_code == 200:
@@ -223,14 +227,14 @@ def main():
                                     # Preserve full payload in report for restore (lens S3)
                                     report.write(json.dumps({"id": mid, "action": "deleted-expired", "tier": tier, "full_payload": payload}) + "\n")
                                     _ledger({"event": "decay-delete", "memory_id": mid, "reason": f"temporal expired at {exp}", "actor": "decay-scan"})
-                        except ValueError:
+                        except (ValueError, TypeError):
                             pass
                 elif tier == "evidence":
-                    # 1.38.0: a record that named its own expiry (metadata.valid_until, the write-time lint's
-                    # field) is soft-retired once that date has passed, whatever its age.
+                    # 1.38.0 + 1.43.0: named expiry (metadata.valid_until) respects protected()
                     vu = payload.get("valid_until")
                     if (vu and mode != "off" and payload.get("retrievable") is not False
-                            and not payload.get("superseded_by") and (retired + would_retire) < RETIRE_CAP):
+                            and not payload.get("superseded_by") and not protected(payload)
+                            and (retired + would_retire) < RETIRE_CAP):
                         try:
                             vu_d = dt.date.fromisoformat(str(vu)[:10])
                         except ValueError:
@@ -250,14 +254,16 @@ def main():
                     if created:
                         try:
                             c_dt = dt.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=dt.timezone.utc)
                             age = (now - c_dt).days
-                            if age > EVIDENCE_AGE_DAYS and not payload.get("replaces") and not payload.get("touched_by_dream"):
+                            live_rec = payload.get("retrievable") is not False and not payload.get("superseded_by")
+                            if live_rec and age > EVIDENCE_AGE_DAYS and not payload.get("replaces") and not payload.get("touched_by_dream"):
                                 flagged += 1
                                 action = "flagged-decay-candidate"
                                 text = str(payload.get("data") or "")
-                                live_rec = payload.get("retrievable") is not False and not payload.get("superseded_by")
                                 why = None
-                                if mode != "off" and live_rec and age > RETIRE_AGE_DAYS and not protected(payload):
+                                if mode != "off" and age > RETIRE_AGE_DAYS and not protected(payload):
                                     if len(text) > RETIRE_LONG_CHARS:
                                         why = f"long ({len(text)} chars)"
                                     elif use_never_retrieved and mid not in seen and not PREFERENCE_SHAPE.search(text):
@@ -272,11 +278,12 @@ def main():
                                         would_retire += 1
                                         action = "would-retire-decay"
                                 report.write(json.dumps({"id": mid, "action": action, "age_days": age, "chars": len(text), "preview": text[:80]}) + "\n")
-                        except ValueError:
+                        except (ValueError, TypeError):
                             pass
     except (httpx.HTTPError, OSError) as e:
         _ledger({"event": "decay-scan-abort", "actor": "decay-scan", "reason": f"mid-run failure: {type(e).__name__}: {str(e)[:120]}", "partial_deleted": deleted, "partial_flagged": flagged})
         print(f"decay-scan: ABORT mid-run after deleted={deleted}, flagged={flagged} ({e})", flush=True)
+        _write_outcome({"deleted_temporal": deleted, "flagged": flagged, "retired": retired, "would_retire": would_retire, "aborted": type(e).__name__})
         return 1
     _ledger({"event": "decay-scan-summary", "actor": "decay-scan", "mode": mode, "deleted_temporal": deleted,
              "flagged": flagged, "retired": retired, "would_retire": would_retire,

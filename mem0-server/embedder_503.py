@@ -218,12 +218,14 @@ def _begin_warm(warm: Callable[[], None],
     def _run() -> None:
         try:
             warm()
-            _warm_state["last_ok_at"] = time.time()
-            _warm_state["last_error"] = None
+            with _warm_lock:
+                _warm_state["last_ok_at"] = time.time()
+                _warm_state["last_error"] = None
             handle.error = None
         except Exception as exc:  # reported on /health/deep and in the log, never raised into a request
             handle.error = _error_text(exc)
-            _warm_state["last_error"] = handle.error
+            with _warm_lock:
+                _warm_state["last_error"] = handle.error
             log.warning("embedder background warm failed; hook bundles abstain on memories until "
                         "it loads: %s", handle.error, exc_info=True)
         finally:
@@ -234,12 +236,12 @@ def _begin_warm(warm: Callable[[], None],
     try:
         spawn(_run)
     except Exception as exc:
+        handle.error = _error_text(exc)
         with _warm_lock:
             _warm_state["running"] = False
-        handle.error = _error_text(exc)
-        _warm_state["last_error"] = handle.error
+            _warm_state["last_error"] = handle.error
         handle.done.set()
-        log.warning("embedder background warm could not start: %s", _warm_state["last_error"])
+        log.warning("embedder background warm could not start: %s", handle.error)
         return False, handle
     return True, handle
 
@@ -340,5 +342,5 @@ def install(app: FastAPI) -> None:
         if wait is None:
             raise exc
         return outage_response(wait)
-    for t in _HTTPX_OUTAGES + _openai_types():
+    for t in _HTTPX_OUTAGES + (httpx.HTTPStatusError,) + _openai_types():
         app.add_exception_handler(t, _handler)

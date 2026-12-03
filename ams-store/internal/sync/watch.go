@@ -298,14 +298,16 @@ func runWatch(ctx context.Context, opt WatchOptions, d watchDeps) (WatchSummary,
 	nextRemote := start.Add(every)
 	lastHead := ""
 	// retryAt is set when a pass found the per-PC lock held: the marker is still dirty
-	// and nothing else will wake the loop for it, so a short timer does.
+	// (or a remote head change is pending) and nothing else will wake the loop for it, so a short timer does.
 	var retryAt time.Time
-	pass := func(ctx context.Context) {
+	retryRemote := false
+	pendingHead := ""
+	pass := func(ctx context.Context) bool {
 		res := d.runSync(ctx)
 		if res.LockHeld {
 			sum.Skipped++
 			retryAt = d.now().Add(RetryHeldAfter)
-			return
+			return false
 		}
 		retryAt = time.Time{}
 		sum.Syncs++
@@ -313,6 +315,7 @@ func runWatch(ctx context.Context, opt WatchOptions, d watchDeps) (WatchSummary,
 			fmt.Fprintf(logw, "watch: sync: %v\n", res.Err)
 		}
 		idleDeadline = d.now().Add(idle)
+		return true
 	}
 
 	for {
@@ -369,8 +372,14 @@ func runWatch(ctx context.Context, opt WatchOptions, d watchDeps) (WatchSummary,
 				return sum, nil
 			}
 			if !retryAt.IsZero() && !now.Before(retryAt) {
-				if d.isDirty() {
-					pass(ctx)
+				if d.isDirty() || retryRemote {
+					if pass(ctx) && retryRemote {
+						if pendingHead != "" {
+							lastHead = pendingHead
+						}
+						retryRemote = false
+						pendingHead = ""
+					}
 				} else {
 					retryAt = time.Time{} // the holder's own pass cleared the marker
 				}
@@ -385,9 +394,17 @@ func runWatch(ctx context.Context, opt WatchOptions, d watchDeps) (WatchSummary,
 					fmt.Fprintf(logw, "watch: ls-remote: %v\n", err)
 				} else if head != "" && head != lastHead {
 					if lastHead != "" {
-						pass(ctx)
+						if pass(ctx) {
+							lastHead = head
+							retryRemote = false
+							pendingHead = ""
+						} else {
+							retryRemote = true
+							pendingHead = head
+						}
+					} else {
+						lastHead = head
 					}
-					lastHead = head
 				}
 			}
 			if !d.now().Before(idleDeadline) {

@@ -216,7 +216,7 @@ tail -20 ~/.mem0/admission-rejected.jsonl
 - **It's `insight` tier and you expected it in the per-prompt block** → insights are deliberately filtered from the hot path; use `memory_search`.
 - **It's a goal or an open question and you expected it in the per-prompt block** → they no longer ride it (1.37.0: `goal_cap` and `oq_cap` are 0). Read the session-start banner, or ask `goals_open` / `open_questions_open`.
 - **It's an old `evidence` record that used to surface and is gone** → with `AMS_DECAY_RETIRE=live` the weekly decay scan soft-retires old long or never-retrieved evidence (`retrievable=false`; the record is kept, `query_class="history"` still finds it, and a `decay-retire` event in the tier-ledger names the id).
-- **Nothing injected at all on a prompt** → abstention-first: nothing cleared the 0.30 gate. That's correct behavior for off-domain prompts.
+- **Nothing injected at all on a prompt** → abstention-first: nothing cleared the active profile's semantic gate (0.70 on EmbeddingGemma-2, 0.30 on EmbeddingGemma-300m). That's correct behavior for off-domain prompts.
 
 ---
 

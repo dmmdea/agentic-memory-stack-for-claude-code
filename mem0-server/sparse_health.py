@@ -155,6 +155,9 @@ def _cache_facts():
         return None, None
 
 
+_CANARY_CACHE: dict = {}
+
+
 def sparse_leg_health(client, collection_name, encode_query_fn):
     """I/O wrapper. ``encode_query_fn(text)`` mirrors mem0's query-side
     encoder (``vector_store._encode_bm25`` — returns a sparse query object,
@@ -177,31 +180,56 @@ def sparse_leg_health(client, collection_name, encode_query_fn):
         ).count
 
         if points == 0:
+            _CANARY_CACHE.pop((id(client), collection_name), None)
             return evaluate_sparse_leg(
                 fastembed_present, bm25_slot, 0, 0, canary,
                 cache_pinned=_pinned, cache_populated=_populated,
             )
 
-        # Oldest bm25-bearing point: filtered scroll, min created_at (no
-        # payload index on created_at exists, so order_by is unavailable —
-        # a full filtered walk at page 1000 measured ~0.2s on the live corpus.
-        # String-min on ISO timestamps is deterministic, which is what the
-        # canary needs; true age ordering is not load-bearing).
+        # 1.43.0: cache the oldest bm25 canary (id, text_lemmatized) keyed by
+        # (id(client), collection_name) and re-verify it via single-point retrieve
+        # instead of full-scrolling the entire collection on every /health/deep call.
+        cache_key = (id(client), collection_name)
         oldest = None  # (sort_key, id, text_lemmatized)
-        offset = None
-        while True:
-            pts, offset = client.scroll(
-                collection_name, scroll_filter=bm25_filter,
-                with_payload=["created_at", "text_lemmatized"],
-                with_vectors=False, limit=1000, offset=offset,
-            )
-            for pt in pts:
-                p = pt.payload or {}
-                key = (str(p.get("created_at") or "~"), str(pt.id))
-                if oldest is None or key < oldest[0]:
-                    oldest = (key, str(pt.id), p.get("text_lemmatized") or "")
-            if offset is None:
-                break
+        cached = _CANARY_CACHE.get(cache_key)
+        if cached is not None and hasattr(client, "retrieve"):
+            try:
+                recs = client.retrieve(
+                    collection_name=collection_name,
+                    ids=[cached[1]],
+                    with_payload=["created_at", "text_lemmatized"],
+                    with_vectors=False,
+                )
+                if recs:
+                    p = recs[0].payload or {}
+                    oldest = (
+                        (str(p.get("created_at") or "~"), str(recs[0].id)),
+                        str(recs[0].id),
+                        p.get("text_lemmatized") or "",
+                    )
+            except Exception:
+                oldest = None
+
+        if oldest is None:
+            # Oldest bm25-bearing point: filtered scroll, min created_at (bounded at 200 pages).
+            offset = None
+            pages = 0
+            while pages < 200:
+                pts, offset = client.scroll(
+                    collection_name, scroll_filter=bm25_filter,
+                    with_payload=["created_at", "text_lemmatized"],
+                    with_vectors=False, limit=1000, offset=offset,
+                )
+                pages += 1
+                for pt in pts:
+                    p = pt.payload or {}
+                    key = (str(p.get("created_at") or "~"), str(pt.id))
+                    if oldest is None or key < oldest[0]:
+                        oldest = (key, str(pt.id), p.get("text_lemmatized") or "")
+                if offset is None:
+                    break
+            if oldest is not None:
+                _CANARY_CACHE[cache_key] = oldest
 
         if oldest is None:
             return evaluate_sparse_leg(

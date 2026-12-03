@@ -1,4 +1,4 @@
-# Stop / PreCompact hook dispatcher - Windows-native PowerShell
+﻿# Stop / PreCompact hook dispatcher - Windows-native PowerShell
 # Replaces stop-extract.sh (which depended on `flock` not present in Git Bash).
 # Fire-and-forget: spawns the actual L1a extractor in a detached hidden PS process and exits 0
 # immediately so Claude Code's session-close path is never blocked.
@@ -17,6 +17,12 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Worker = Join-Path $ScriptDir 'l1a-extract.ps1'
 
 if (-not (Test-Path $Worker)) { exit 0 }
+
+# Host kind (P4-3). Defined BEFORE stdin reading so Stop/PreCompact fixture sampling resolves
+# $HomeDirPath cleanly instead of throwing Join-Path $null. PS 5.1 has no $PSVersionTable.Platform.
+$IsUnixHost = ($PSVersionTable.Platform -eq 'Unix')
+$HomeDirPath = if ($IsUnixHost) { $HOME } else { $env:USERPROFILE }
+$TempDirPath = if ($IsUnixHost) { '/tmp' } else { $env:TEMP }
 
 # Primary: read hook event JSON from stdin (Claude Code's actual delivery mechanism)
 $trans = $null
@@ -47,13 +53,6 @@ try {
         } catch {}
     }
 } catch { }
-
-# Host kind (P4-3). A spawner must stay tiny - it runs on every Stop and PreCompact - so it
-# carries these two lines rather than dot-sourcing the shared library. PS 5.1 has no
-# $PSVersionTable.Platform, so its absence reads as Windows.
-$IsUnixHost = ($PSVersionTable.Platform -eq 'Unix')
-$HomeDirPath = if ($IsUnixHost) { $HOME } else { $env:USERPROFILE }
-$TempDirPath = if ($IsUnixHost) { '/tmp' } else { $env:TEMP }
 
 # Fallback: env vars (never populated by Claude Code but kept for manual/test invocations)
 if (-not $trans) { $trans = $env:CLAUDE_TRANSCRIPT_PATH }

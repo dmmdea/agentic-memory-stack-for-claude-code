@@ -427,7 +427,7 @@ Check "mem0 add+search round-trip ($stackRole -> $authorityUrl)" {
         try { $smokeId = "$(@($added.results)[0].id)".Trim() } catch { }
         $found = $false
         try {
-            $searchBody = @{ query = 'smoke-test memory'; filters = @{ user_id = 'verify-test' }; top_k = 1; threshold = 0.1 } | ConvertTo-Json -Compress
+            $searchBody = @{ query = 'smoke-test memory'; filters = @{ user_id = 'verify-test' }; limit = 1; threshold = 0.1; hook_contract_version = '17.0' } | ConvertTo-Json -Compress
             foreach ($attempt in 1..3) {
                 try {
                     $r = Invoke-RestMethod -Uri "$authorityUrl/v1/memories/search" -Method Post -Headers $hdr -Body $searchBody -TimeoutSec 60

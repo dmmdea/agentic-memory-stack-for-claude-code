@@ -5,9 +5,9 @@ One binary that maintains Claude Code's native per-workspace auto-memory stores
 It replaces the PowerShell store library, the write gate and the nightly compactor on
 every PC, and it is the tool the Linux authority runs on the hub.
 
-**Status: scaffold.** The parse/render core, store enumeration, frontmatter, the atomic
-writer and the git wrapper are implemented and tested. Every verb is still a stub that
-prints `not implemented` and exits 64; the engines land in the tasks that follow.
+**Status: shipped.** Every verb (`derive`, `harvest`, `lint`, `gate`, `sync`, `sync --watch`,
+`lock`, `judge-apply`) is implemented, tested, and distributed as prebuilt release assets on
+tagged releases (`v*`). See `docs/systems/ams-store.md` for full architecture and rollout details.
 
 ## Verbs
 

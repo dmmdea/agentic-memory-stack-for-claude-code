@@ -193,11 +193,10 @@ def _acquire_dedup_lock() -> int | None:
         return None
 
 def _release_dedup_lock(fd: int):
-    """Best-effort release: an OSError is reported on stderr, never raised (the run is over)."""
+    """Best-effort release: keep the lock inode on disk (never unlink under flock)."""
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-        DEDUP_LOCK.unlink(missing_ok=True)
     except OSError as e:
         print(f"semantic-dedup: lock release failed ({DEDUP_LOCK}): {e}", file=sys.stderr)
 
@@ -205,12 +204,13 @@ def scroll_all_with_vectors():
     """Every point with its payload and DENSE vector as a float32 array.
 
     Memory: the raw JSON vectors are converted page by page, so the resident set is one numpy
-    row per point (about 3 KB) instead of 768 python floats. A point whose vector has no dense
-    entry keeps vector=None and is counted by plan_dedup, never silently dropped."""
+    row per point (about 3 KB) instead of 768 python floats. Requesting with_vector=[""] asks
+    Qdrant for ONLY the unnamed dense vector (skipping BM25 sparse vector JSON transfer).
+    A point whose vector has no dense entry keeps vector=None and is counted by plan_dedup."""
     import numpy as np
     points, off = [], None
     while True:
-        body = {"limit": 256, "with_payload": True, "with_vector": True}
+        body = {"limit": 256, "with_payload": True, "with_vector": [""]}
         if off is not None: body["offset"] = off
         r = httpx.post(f"{QDRANT}/collections/{COLLECTION}/points/scroll", json=body, timeout=30.0)
         r.raise_for_status()
@@ -236,12 +236,14 @@ DEGRADE_DELETE_FAIL_FRACTION = 0.5   # more than this share of the planned delet
 def _is_operator_insight(payload) -> bool:
     """An insight the operator wrote or promoted, as opposed to the consolidator's own output.
 
-    Insights can only be added through the consolidator's source; any other insight arrived by
-    the operator's hand (or a user-direct promotion) and is never auto-merged. The consolidator's
-    own near-duplicate insights are exactly what this job exists to drain, so they stay eligible."""
+    Insights can only be added through the consolidator's source (c1-consolidator on Windows
+    or dream-consolidator on the native authority); any other insight arrived by the operator's
+    hand (or a user-direct promotion) and is never auto-merged. The consolidator's own
+    near-duplicate insights are exactly what this job exists to drain, so they stay eligible."""
     if payload.get("tier") != "insight":
         return False
-    return "c1-consolidator" not in str(payload.get("source") or "")
+    src = str(payload.get("source") or "")
+    return not any(tag in src for tag in ("c1-consolidator", "dream-consolidator"))
 
 
 def _is_protected(payload) -> bool:
@@ -293,9 +295,11 @@ def _candidate_pairs(pts):
             continue
         pl = p.get("payload") or {}
         tier = pl.get("tier")
-        # canonical never enters a comparison, and a record with no tier never matched anything
-        # in the old pairwise loop either (its None tier was compared against the other side)
+        # canonical never enters a comparison; retired/superseded records are already hidden
+        # from retrieval and must not serve as the surviving 'older' record that deletes a live one.
         if tier is None or tier == "canonical":
+            continue
+        if pl.get("retrievable") is False or pl.get("superseded_by"):
             continue
         groups.setdefault((tier, _partition_key(pl)), []).append(idx)
     pairs = []
@@ -336,7 +340,7 @@ def plan_dedup(pts, max_deletions=DEFAULT_MAX_DELETIONS):
         if str(a["id"]) in gone or str(b["id"]) in gone:
             continue
         pa, pb = a.get("payload") or {}, b.get("payload") or {}
-        older, newer = (a, b) if pa.get("created_at", "") <= pb.get("created_at", "") else (b, a)
+        older, newer = (a, b) if (pa.get("created_at") or "") <= (pb.get("created_at") or "") else (b, a)
         p_older, p_newer = older.get("payload") or {}, newer.get("payload") or {}
         verdict = decide_pair(p_older, p_newer)
         if verdict == "skip":
@@ -451,11 +455,12 @@ def _run(dry_run=False, max_deletions=DEFAULT_MAX_DELETIONS):
         print(f"semantic-dedup: scanned={stats['scanned']} skipped_no_vector={stats['skipped_no_vector']} "
               f"compared_pairs={stats['compared_pairs']} candidates={stats['candidates']} "
               f"protected_skips={stats['protected_skips']} max_deletions={max_deletions}", flush=True)
-        # F6: dry runs write (and unlink) ONLY their own report file — the
-        # real report is the restore record and only a real run replaces it.
+        # F6 + 1.43.0: dry runs replace ONLY their own review file; live runs APPEND to REPORT
+        # so prior nights' restore payloads (deleted_full_payload) are never wiped.
         report_path = REPORT_DRY if dry_run else REPORT
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.unlink(missing_ok=True)
+        if dry_run:
+            report_path.unlink(missing_ok=True)
         with httpx.Client(headers=H, timeout=15.0) as c, report_path.open("a", encoding="utf-8") as report:
             for d in decisions:
                 report_rec = {k: v for k, v in d.items() if k != "within_cap"}
@@ -488,7 +493,10 @@ def _run(dry_run=False, max_deletions=DEFAULT_MAX_DELETIONS):
     except (httpx.HTTPError, OSError) as e:
         _append_ledger({"event": "dedup-scan-abort", "actor": "semantic-dedup", "reason": f"mid-run failure: {type(e).__name__}: {str(e)[:120]}", "partial_deletions": deletions})
         print(f"semantic-dedup: ABORT mid-run after deletions={deletions} ({e})", flush=True)
+        stats["deleted"] = deletions
+        stats["delete_failed"] = failures
         _append_summary(f"degraded:aborted:{type(e).__name__}", deletions=deletions, dry_run=dry_run, counts=stats)
+        _write_outcome(f"failed:aborted-{type(e).__name__}", stats)
         return 1
     stats["deleted"] = deletions   # what actually happened (a failed API delete is not a deletion)
     stats["delete_failed"] = failures

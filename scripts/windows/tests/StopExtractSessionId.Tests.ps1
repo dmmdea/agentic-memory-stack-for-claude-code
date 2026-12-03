@@ -116,9 +116,9 @@ Describe 'l1a-extract.ps1 keys the episode on the session the spawner passed' {
     }
     It 'posts the resolved session id, not one derived from the snapshot file name' {
         $script:l1a | Should -Match 'session_id\s*=\s*\$episodeSessionId'
-        # 1.41: the window function takes the hook's id as -EpisodeSessionHint (the primary run passes -SessionId, a
-        # catch-up passes none) and the path it reads as -ReadPath; the snapshot-name rule itself is unchanged.
-        $script:l1a | Should -Match 'Resolve-L1aSessionId\s+-SessionId\s+\$EpisodeSessionHint\s+-TranscriptPath\s+\$ReadPath'
+        # 1.43: resolve the fallback session id from $sourceTranscript (the real transcript when a
+        # PreCompact snapshot is analysed), never from the temp snapshot's own file name.
+        $script:l1a | Should -Match 'Resolve-L1aSessionId\s+-SessionId\s+\$EpisodeSessionHint\s+-TranscriptPath\s+\$sourceTranscript'
         $script:l1a | Should -Match '-EpisodeSessionHint\s+\$SessionId\b'
         $script:l1a | Should -Not -Match "GetFileNameWithoutExtension\(\`$TranscriptPath\)"
     }

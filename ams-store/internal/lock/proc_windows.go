@@ -24,6 +24,13 @@ func ProcessAlive(pid int, startUnix int64) bool {
 		return false
 	}
 	defer windows.CloseHandle(h)
+	// 1.43.0: a terminated process whose handle is still held by a parent/monitor still opens
+	// via OpenProcess and reports its creation time. Verify STILL_ACTIVE (259) via GetExitCodeProcess.
+	const stillActive = 259
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(h, &exitCode); err == nil && exitCode != stillActive {
+		return false
+	}
 	if startUnix == 0 {
 		return true
 	}

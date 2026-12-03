@@ -117,19 +117,30 @@ func CommitDeletions(ctx context.Context, repo HistoryRepo, relPaths []string, s
 // (", false"), meaning "no known migration". A wrong id written into a fact file would
 // make the judge update someone else's record.
 func MigratedFor(repo HistoryRepo, slug string) (string, bool) {
-	return migratedFor(context.Background(), repo, slug)
+	return migratedFor(context.Background(), repo, "", slug)
 }
 
-func migratedFor(ctx context.Context, repo HistoryRepo, slug string) (string, bool) {
+// MigratedForWorkspace scopes the lookup to commits touching <workspace>/memory/<slug> so
+// a migrated slug in one workspace can never collide with an unrelated workspace sharing history.git.
+func MigratedForWorkspace(repo HistoryRepo, workspace, slug string) (string, bool) {
+	return migratedFor(context.Background(), repo, workspace, slug)
+}
+
+func migratedFor(ctx context.Context, repo HistoryRepo, workspace, slug string) (string, bool) {
 	if !repo.Valid() || !reSlug.MatchString(slug) {
 		return "", false
 	}
 	opt := gitx.Options{GitDir: repo.GitDir, WorkTree: repo.WorkTree, Timeout: 30 * time.Second}
 	// --fixed-strings keeps a slug's dots literal; the full parse below is what decides,
 	// so the grep is only a cheap pre-filter.
-	res, err := gitx.Run(ctx, opt,
+	args := []string{
 		"log", "--no-color", "--format=%H%x00%B%x00", "--fixed-strings",
-		"--grep="+TrailerKey+": "+slug+" ", "-n", "50")
+		"--grep=" + TrailerKey + ": " + slug + " ", "-n", "50",
+	}
+	if workspace != "" {
+		args = append(args, "--", workspace+"/memory")
+	}
+	res, err := gitx.Run(ctx, opt, args...)
 	if err != nil {
 		return "", false
 	}
@@ -153,6 +164,11 @@ type HistoryMigrated struct {
 // MigratedFor implements the lookup.
 func (h HistoryMigrated) MigratedFor(slug string) (string, bool) {
 	return MigratedFor(h.Repo, slug)
+}
+
+// MigratedForWorkspace scopes the lookup to one workspace.
+func (h HistoryMigrated) MigratedForWorkspace(workspace, slug string) (string, bool) {
+	return MigratedForWorkspace(h.Repo, workspace, slug)
 }
 
 // DeletedInHistory reports whether a store-relative path was removed by a commit in the

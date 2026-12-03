@@ -198,6 +198,12 @@ fi
 # the compactor having gone silent / the history repo growing a remote) - long-line noise is left
 # to the write-time hook, which reports it where it can actually be fixed. A run receipt from the
 # last 24h is surfaced so a night's changes are visible without opening anything.
+_WINPROFILE=""
+case "${BASH_SOURCE[0]:-}" in
+  /mnt/c/Users/*) _WINPROFILE="$(echo "${BASH_SOURCE[0]}" | sed -E 's#^(/mnt/c/Users/[^/]+)/.*#\1#')" ;;
+esac
+[ -n "${AMS_WINPROFILE_OVERRIDE:-}" ] && _WINPROFILE="$AMS_WINPROFILE_OVERRIDE"
+
 _AMLINT=""
 for _c in "$HOME/.claude/state/automemory/lint-summary.json" "/mnt/c/Users/$USER/.claude/state/automemory/lint-summary.json"; do
   [ -f "$_c" ] && { _AMLINT="$_c"; break; }
@@ -609,19 +615,22 @@ print(json.dumps({
     'query_class': 'canonical',
     'threshold': 0,
     'limit': 50,
+    'hook_contract_version': '17.0',
     'filters': {'tier': 'canonical', 'user_id': '__WSL_USER__', 'brand': sys.argv[1]},
 }))
 " "$BRAND" 2>/dev/null)
   canon=$(curl -fsS --max-time 3 -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" "$AMS_URL/v1/memories/search" -d "$canon_body" 2>/dev/null \
     | python3 -c "
 import sys, json
+brand = sys.argv[1]
+campaign = sys.argv[2]
 try:
     d = json.load(sys.stdin)
     recs = []
     for r in d.get('results', []):
         md = r.get('metadata') or {}
         rc = md.get('campaign') or ''
-        if md.get('tier') == 'canonical' and md.get('brand') == '$BRAND' and (not rc or rc == '$CAMPAIGN'):
+        if md.get('tier') == 'canonical' and md.get('brand') == brand and (not rc or rc == campaign):
             recs.append(r)
         if len(recs) >= 8:
             break
@@ -630,7 +639,7 @@ try:
         print(f'  - [canonical] {text}')
 except Exception:
     pass
-" 2>/dev/null)
+" "$BRAND" "$CAMPAIGN" 2>/dev/null)
   # v0.28 Phase 2a: advisory frame — emitted iff ≥1 canonical fact exists.
   # The frame is advisory ("verify before risky actions"), never an imperative.
   if [ -n "$canon" ]; then
@@ -646,7 +655,9 @@ except Exception:
     INIT_ENC=$(python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))" "$INITIATIVE" 2>/dev/null)
     [ -n "$INIT_ENC" ] && INIT_Q="&initiative=$INIT_ENC"
   fi
-  goals=$(curl -fsS --max-time 2 -H "X-API-Key: $KEY" "$AMS_URL/v1/goals?status=open&brand=$BRAND&limit=3${INIT_Q}" 2>/dev/null \
+  BRAND_ENC=$(python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))" "$BRAND" 2>/dev/null)
+  [ -z "$BRAND_ENC" ] && BRAND_ENC="$BRAND"
+  goals=$(curl -fsS --max-time 2 -H "X-API-Key: $KEY" "$AMS_URL/v1/goals?status=open&brand=${BRAND_ENC}&limit=3${INIT_Q}" 2>/dev/null \
     | python3 -c "
 import sys, json
 try:
@@ -845,9 +856,9 @@ fi
 _JHB="$HOME/.mem0/jobs-heartbeat.json"
 if [ "$_ROLE" = brain ] && [ -s "$_JHB" ]; then
   _jq=$(python3 -c "
-import json, datetime as dt
+import json, sys, datetime as dt
 try:
-    d = json.load(open('$_JHB'))
+    d = json.load(open(sys.argv[1]))
     ts = dt.datetime.fromisoformat(str(d.get('ts')).replace('Z', '+00:00'))
     age_h = (dt.datetime.now(dt.timezone.utc) - ts).total_seconds() / 3600
     bits = []
@@ -857,7 +868,7 @@ try:
     if d.get('oldest_running_age_s') and float(d['oldest_running_age_s']) > 172800: bits.append('a job has been RUNNING %.0fh (wedged claim - jobs.py status <name>)' % (float(d['oldest_running_age_s'])/3600))
     print('; '.join(bits))
 except Exception:
-    pass" 2>/dev/null)
+    pass" "$_JHB" 2>/dev/null)
   [ -n "$_jq" ] && _hb+="$_jq. "
 fi
 [ -n "$_hb" ] && echo "[heartbeat] $_hb"

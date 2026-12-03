@@ -89,8 +89,8 @@ dozen items across the whole fleet and is recomputable in milliseconds; a monoto
 would silently suppress an issue that was fixed and later recurred.
 
 Two findings watch the maintainer itself: a store above trigger with no run receipt in 48 hours
-(the nightly job is not actually running), and a history repository that has gained a remote
-(these stores hold private material and must never be pushed).
+(the nightly job is not actually running), and a history repository that has gained an unauthorized remote
+(these stores hold private material and must only sync with the configured private hub remote, never a public remote).
 
 ### Pillar 2 — write-time lint (the source fix)
 
@@ -192,7 +192,7 @@ agents glob it, so a maintenance folder there would resurface removed facts in e
 |---|---|---|
 | `scripts/windows/memory-lint.ps1` | session start, 6h throttle | lint summary only |
 | `scripts/windows/memory-index-write-gate.ps1` | `PostToolUse` Write/Edit (until 1.25.0; replaced by `ams-store gate` on a cut-over PC) | MEMORY.md (only at/over the sync limit, CAS-guarded) + `write-gate-receipts.jsonl` |
-| `scripts/windows/memory-compact.ps1` | scheduled task, 05:00, 23h throttle (until 1.25.0; the task is removed on a cut-over PC) | Index, history, receipts |
+| `scripts/windows/memory-compact.ps1` | scheduled task, 05:00, 12h throttle (until 1.25.0; the task is removed on a cut-over PC) | Index, history, receipts |
 | `scripts/windows/memory-store-lib.ps1` | dot-sourced library | nothing |
 
 The compactor accepts `-DryRun` (decide and report, write nothing), `-Force` (bypass throttle,
@@ -274,7 +274,8 @@ execution time limit must not lose the record of what it already did.
 ## Security and privacy notes
 
 These stores contain credentials, endpoints and private brand facts. Consequences: the history
-repository must never gain a remote (asserted by lint), maintainer state stays out of the synced
+repository must never point at an unauthorized remote (asserted by lint; only the configured private
+hub remote is permitted on cut-over PCs), maintainer state stays out of the synced
 store directory, and migrated records carry their workspace tag so they cannot be read as
 belonging to another brand.
 
@@ -327,7 +328,7 @@ when the judge is down, feasibility failing loud, idempotence, and dry-run purit
 
 - [`scripts/windows/memory-store-lib.ps1`](../../scripts/windows/memory-store-lib.ps1) — primitives
 - [`scripts/windows/memory-lint.ps1`](../../scripts/windows/memory-lint.ps1) — pillar 1
-- [`claude-config/memory-index-write-lint.sh`](../../claude-config/memory-index-write-lint.sh) — pillar 2
+- [`scripts/windows/memory-index-write-gate.ps1`](../../scripts/windows/memory-index-write-gate.ps1) — pillar 2 (legacy PowerShell gate; superseded on cut-over PCs by `ams-store gate`)
 - [`scripts/windows/memory-compact.ps1`](../../scripts/windows/memory-compact.ps1) — pillar 3
 - [`scripts/wsl/semantic-dedup.py`](../../scripts/wsl/semantic-dedup.py) — migration exemption
 

@@ -135,7 +135,7 @@ def save_state(state: dict) -> None:
     # operator's reviewed_keys; the timer floats (OnBootSec+6h) and can coincide
     # with the 03:30 backup, whose raw cp of a half-written file would restore as
     # an empty review state and resurrect every reviewed flag.
-    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp = STATE_FILE.with_suffix(f".json.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
 
@@ -267,7 +267,10 @@ def parse_ts(s: str | None) -> dt.datetime | None:
     if not s or not isinstance(s, str):
         return None
     try:
-        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
     except (ValueError, TypeError):
         return None
 

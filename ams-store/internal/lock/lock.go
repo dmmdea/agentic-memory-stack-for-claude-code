@@ -253,7 +253,7 @@ func (l *Lock) Release() error {
 	l.released = true
 	defer releaseMutexes(l.mutexes)
 	cur, err := ReadHolder(l.path)
-	if err == nil && cur != nil && (cur.PID != l.holder.PID || !cur.AcquiredAt.Equal(l.holder.AcquiredAt)) {
+	if err != nil || cur == nil || cur.PID != l.holder.PID || !cur.AcquiredAt.Equal(l.holder.AcquiredAt) {
 		return nil
 	}
 	if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {

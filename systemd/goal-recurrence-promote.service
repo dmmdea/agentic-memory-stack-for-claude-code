@@ -3,6 +3,7 @@ Description=Nightly goal recurrence promotion (cross-session intents -> earned g
 After=network-online.target
 
 [Service]
+UMask=0077
 Type=oneshot
 # Goals are earned, not minted: ingest no longer creates goal rows; this job is the only automatic producer.
 # It mines the unmatched intents serialized on episodes and creates a goal

@@ -1,4 +1,4 @@
-# user-prompt-lib.ps1 — v0.18 MED-20/21: dot-sourceable pure logic for
+﻿# user-prompt-lib.ps1 — v0.18 MED-20/21: dot-sourceable pure logic for
 # user-prompt-extract.ps1 (Phase 0.B decision-capture predicate + Phase 0.D
 # proactive-injection admission policy).
 # v0.20 A.5: + resident-daemon client (named pipe 'mem0-hook-daemon') and the
@@ -366,8 +366,8 @@ function Redact-Secrets {
         @('(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{10,}', '[REDACTED_OPENAI_KEY]'),
         @('(?i)(Authorization[ \t]*:[ \t]*Bearer[ \t]+)[^\s"'']+', '$1[REDACTED]'),
         @('(?i)(Authorization[ \t]*:[ \t]*Basic[ \t]+)[^\s"'']+', '$1[REDACTED]'),
-        @('(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)(?:(?:["''](?:\\.|[^\\\r\n]){4,200}["'']|["''](?:\\.|[^"''\\\r\n]){4,200})|(?=[^\s"''\r\n]{4})(?:[^\s"''\r\n]{16,200}|[^\s"''\r\n]{0,200}[0-9][^\s"''\r\n]{0,200}))', '$1[REDACTED]'),
-        @('(?i)(["''][A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)["''][ \t]*:[ \t]*["''])([^"''\r\n]{0,200}[0-9][^"''\r\n]{0,200})(["''])', '$1[REDACTED]$3'),
+        @('(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n]){4,200}"|''(?:\\.|[^''\\\r\n]){4,200}''|["''](?:\\.|[^"''\\\r\n]){4,200}|(?=[^\s"''\r\n]{4})(?:[^\s"''\r\n]{16,200}|[^\s"''\r\n]{0,200}[0-9][^\s"''\r\n]{0,200}))', '$1[REDACTED]'),
+        @('(?i)(["''][A-Za-z0-9_-]{0,64}(?:api[_-]?key|token|password|passwd|secret)["''][ \t]*:[ \t]*["''])([^"''\r\n]{0,200}[0-9][^"''\r\n]{0,200})(["''])', '$1[REDACTED]$3'),
         @('(?im)^([ \t]*(?:[-*+][ \t]+)?(?:value|key|api[_-]?key|token|password|passwd|secret)[ \t]*[:=][ \t]*)["''\x60]?(?:[A-Za-z0-9]{32,}[A-Za-z0-9+/=_-]*|[0-9a-f][0-9a-f-]{31,})', '$1[REDACTED]'),
         @('(?-i:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36,})', '[REDACTED_GITHUB_TOKEN]'),
         @('(?-i:(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{60,})', '[REDACTED_GITHUB_TOKEN]'),
@@ -643,25 +643,35 @@ function Get-SessionInitiative {
         return $seg[$seg.Length - 1]
     }
     # Prefer the git repo root leaf (stable across any subdir of the repo).
+    $p = $null
     try {
+        $gitCwd = $Cwd.TrimEnd('\')
+        if ($gitCwd -match '^[A-Za-z]:$') { $gitCwd = $gitCwd + '/' }
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = 'git'
-        $psi.Arguments = '-C "' + $Cwd + '" rev-parse --show-toplevel'
+        $psi.Arguments = '-C "' + $gitCwd + '" rev-parse --show-toplevel'
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
         $p = [System.Diagnostics.Process]::Start($psi)
         if ($p) {
-            $top = $p.StandardOutput.ReadToEnd()
-            [void]$p.StandardError.ReadToEnd()
-            if (-not $p.WaitForExit(1500)) { try { $p.Kill() } catch {}; $top = $null }
-            if ($p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($top)) {
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(1500)) {
+                try { $p.Kill() } catch {}
+                $top = $null
+            } else {
+                $top = if ($outTask.Wait(200)) { $outTask.Result } else { $null }
+                [void]$errTask.Wait(100)
+            }
+            if ($p.HasExited -and $p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($top)) {
                 $leaf = & $leafFrom ($top.Trim())
                 if ($leaf) { return $leaf }
             }
         }
     } catch {}
+    finally { if ($p) { try { $p.Dispose() } catch {} } }
     # Not a git repo (or git unavailable): fall back to the cwd leaf.
     return (& $leafFrom $Cwd)
 }
@@ -1048,13 +1058,18 @@ function Format-MemoryContextBlock {
     # inferred brand (unknown-brand session), keep ONLY brand-neutral rows so a
     # brand-tagged goal/question never leaks into an unrecognized session. The
     # server already fails closed (only_brand_neutral); this is the client backstop.
+    $sharedForGate = @()
+    try { $sharedForGate = @(Get-SharedBrands) } catch { $sharedForGate = @() }
     $brandGate = {
         param($row)
         $rowBrand = $row.brand
+        if ([string]::IsNullOrWhiteSpace([string]$rowBrand)) { return $true }
+        $rbNorm = ([string]$rowBrand).Trim().ToLowerInvariant()
+        if ($sharedForGate -contains $rbNorm) { return $true }
         if ($Brand) {
-            return ([string]::IsNullOrWhiteSpace([string]$rowBrand) -or ($rowBrand -eq $Brand))
+            return ($rbNorm -eq ([string]$Brand).Trim().ToLowerInvariant())
         }
-        return [string]::IsNullOrWhiteSpace([string]$rowBrand)
+        return $false
     }
 
     # C10: each section is built into its own list first, then appended unless its content equals
@@ -1778,7 +1793,10 @@ function Save-HookFixture {
         # v0.18 LOW-2: sub-second timestamp avoids 1-second filename collisions
         $ts = [System.DateTime]::Now.ToString('yyyyMMdd-HHmmss-fff')
         $path = $FixtureDir + '\' + $EventName + '-' + $ts + '-contract' + $ContractVersion + '.json'
-        [System.IO.File]::WriteAllText($path, $RawBytes)
+        # 1.43.0: scrub credential-shaped spans before persisting sampled hook payloads to disk
+        # (safe non-secret JSON passes through byte-for-byte identical).
+        $safeBytes = Redact-Secrets $RawBytes
+        [System.IO.File]::WriteAllText($path, $safeBytes)
         $files = [System.IO.DirectoryInfo]::new($FixtureDir).GetFiles($EventName + '-*.json')
         if ($files.Count -gt 20) {
             [System.Array]::Sort($files, [System.Comparison[System.IO.FileInfo]]{
@@ -2210,7 +2228,7 @@ function Invoke-DaemonBundle {
         [string]$ExpectedLibHash,
         [string]$PipeName = 'mem0-hook-daemon',
         [int]$ConnectTimeoutMs = 100,
-        [int]$ResponseTimeoutMs = 2500,
+        [int]$ResponseTimeoutMs = 8000,
         [string]$SpawnDaemonPath
     )
     if (-not $Request) { return $null }
@@ -2324,7 +2342,7 @@ function Invoke-DaemonRawTransaction {
         [string]$ExpectedLibHash,
         [string]$PipeName = 'mem0-hook-daemon',
         [int]$ConnectTimeoutMs = 100,
-        [int]$ResponseTimeoutMs = 2500,
+        [int]$ResponseTimeoutMs = 8000,
         [string]$SpawnDaemonPath
     )
     if ([string]::IsNullOrEmpty($RawStdin)) { return $null }

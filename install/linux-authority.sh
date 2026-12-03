@@ -337,7 +337,10 @@ UNITS="$(printf '%s\n' $UNITS | grep -vx "$NFT_UNIT" | tr '\n' ' ')"
 # or dry run decides; --render-only (the test harness) renders the full set.
 drop_unit() { UNITS="$(printf '%s\n' $UNITS | grep -vx "$1" | tr '\n' ' ')"; }
 if [ -z "$RENDER_ONLY" ]; then
-    if [ -z "$PCLOUD_DIR" ] && [ ! -d "$HOME/pCloudDrive" ] && [ ! -f "$SYSTEMD_USER_DIR/ams-step-pcloud-copy.service" ]; then
+    if [ "${SET_PCLOUD_DIR:-0}" = 1 ] && [ -z "$PCLOUD_DIR" ]; then
+        drop_unit ams-step-pcloud-copy.service
+        echo "    --pcloud-dir explicitly cleared: no pcloud-copy step"
+    elif [ -z "$PCLOUD_DIR" ] && [ ! -d "$HOME/pCloudDrive" ] && [ ! -f "$SYSTEMD_USER_DIR/ams-step-pcloud-copy.service" ]; then
         drop_unit ams-step-pcloud-copy.service
         echo "    --pcloud-dir not configured and no ~/pCloudDrive: no pcloud-copy step (the backup set is not mirrored off-box; pass --pcloud-dir <dir> to add it)"
     fi
@@ -745,7 +748,25 @@ systemctl --user enable --now ams-nightly.timer 2>/dev/null || echo "    (ams-ni
 # The step services attach to the target through their [Install] WantedBy=; that symlink only
 # exists once each step is ENABLED (not started). The first live chain run started the target
 # and pulled in nothing because only the timer had been enabled.
-for u in "$SYSTEMD_USER_DIR"/ams-step-*.service; do [ -f "$u" ] && systemctl --user enable "$(basename "$u")" >/dev/null 2>&1; done
+# 1.43.0: disable and remove any previously-installed ams-step-*.service that was dropped
+# from $UNITS (e.g. cleared --wiki-sources / --ams-checkout / --pcloud-dir), then enable
+# only the units in $UNITS instead of globbing stale leftovers.
+for u in "$SYSTEMD_USER_DIR"/ams-step-*.service; do
+    [ -f "$u" ] || continue
+    ubase="$(basename "$u")"
+    case " $UNITS " in
+        *" $ubase "*) ;;
+        *)
+            systemctl --user disable "$ubase" >/dev/null 2>&1 || true
+            rm -f "$u"
+            echo "    removed dropped step unit: $ubase"
+            ;;
+    esac
+done
+systemctl --user daemon-reload
+for u in "$SYSTEMD_USER_DIR"/ams-step-*.service; do
+    [ -f "$u" ] && systemctl --user enable "$(basename "$u")" >/dev/null 2>&1
+done
 echo "    chain steps enabled: $(ls "$SYSTEMD_USER_DIR"/ams-nightly.target.wants/ 2>/dev/null | tr "\n" " ")"
 for i in $(seq 1 60); do curl -sf -m 2 "http://$BIND_IP:18791/health" >/dev/null && break; sleep 2; done
 curl -sf -m 5 "http://$BIND_IP:18791/health" | jq -c . || fail "mem0 did not answer on http://$BIND_IP:18791/health (journalctl --user -u mem0)"

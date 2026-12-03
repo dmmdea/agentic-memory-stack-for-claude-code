@@ -378,6 +378,45 @@ func TestJudge_ForceBypassesWindow(t *testing.T) {
 	}
 }
 
+// Audit regression: lineFloorPlan must fire at lines == store.TriggerLines (not only >),
+// and duplicate entries for a migrated slug must all be removed without leaving ghosts.
+func TestLineFloor_FiresAtExactTriggerLines(t *testing.T) {
+	// 2 header lines + (TriggerLines - 2) entries = exactly TriggerLines lines.
+	n := store.TriggerLines - 2
+	lines := []string{"# Memory Index", ""}
+	facts := map[string]string{}
+	for i := 1; i <= n; i++ {
+		slug := "lf" + itoa(i) + ".md"
+		lines = append(lines, entryLine("LF "+itoa(i), slug, "short hook "+itoa(i)))
+		facts[slug] = factFile("lf"+itoa(i), "fact", "project", "small body "+itoa(i))
+	}
+	f := newFixture(t, "ws", lines, facts, testutil.Mem0OK)
+	if got := index.Parse(f.indexText()).LineCount(); got != store.TriggerLines {
+		t.Fatalf("fixture lines = %d, want %d", got, store.TriggerLines)
+	}
+	res := f.apply(nil, nil)
+	if res.Status != StatusApplied || res.LineFloored == 0 {
+		t.Fatalf("expected line floor to fire at exactly %d lines: status=%q lineFloored=%d note=%s",
+			store.TriggerLines, res.Status, res.LineFloored, res.Note)
+	}
+}
+
+func TestMigrate_RemovesDuplicateSlugLinesWithoutGhosts(t *testing.T) {
+	lines, facts := bigStore(60)
+	// Inject a duplicate entry line for fact1.md so keep contains two records for the same slug.
+	lines = append(lines, entryLine("Fact 1 dup", "fact1.md", "duplicate line for fact1"))
+	f := newFixture(t, "ws", lines, facts, testutil.Mem0OK)
+
+	res := f.apply([]Decision{migrate("fact1.md")}, nil)
+	if res.Status != StatusApplied || res.Migrated != 1 {
+		t.Fatalf("expected clean migration removing all duplicate lines: status=%q migrated=%d note=%s",
+			res.Status, res.Migrated, res.Note)
+	}
+	if strings.Contains(f.indexText(), "(fact1.md)") {
+		t.Error("duplicate link to migrated fact1.md survived in MEMORY.md")
+	}
+}
+
 // --- small helpers -------------------------------------------------------------------
 
 func itoa(n int) string { return strconv.Itoa(n) }

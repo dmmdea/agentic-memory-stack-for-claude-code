@@ -164,3 +164,14 @@ def test_json_text_columns_of_an_episode_are_masked_leaf_by_leaf():
     assert secret not in out[0]["advanced_goals"] and secret not in out[0]["blocked_goals"]
     assert json.loads(out[0]["advanced_goals"])[0]["goal_title"] == "g"      # still valid JSON, same shape
     assert out[0]["open_questions"] == row["open_questions"]                   # an unchanged column is untouched
+
+
+def test_introduces_redaction_marker_counts_additional_markers():
+    """A stored record that already carries one redaction marker must still reject a PUT
+    introducing a second marker (count-based check, not boolean presence)."""
+    secret = "sk-" + "ABCD1234567890efgh"
+    stored = f"token A is [REDACTED] and token B is {secret}"
+    assert redact.introduces_redaction_marker("token A is [REDACTED] and token B is [REDACTED_OPENAI_KEY]", stored) is True
+    assert redact.introduces_redaction_marker("token A is [REDACTED] and note updated", stored) is False
+    assert redact.introduces_redaction_marker("new [REDACTED_AWS_KEY]", "plain text") is False
+    assert redact.introduces_redaction_marker("new [REDACTED_OPENAI_KEY]", f"key {secret}") is True

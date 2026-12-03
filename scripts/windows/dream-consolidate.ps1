@@ -1,4 +1,4 @@
-# Dream Consolidator - 4-phase pattern (orient -> gather -> consolidate -> prune)
+﻿# Dream Consolidator - 4-phase pattern (orient -> gather -> consolidate -> prune)
 # Replaces c1-consolidate.ps1 in v0.13. Ported from grandamenium/dream-skill MIT.
 # Fires nightly 3am via Windows Task Scheduler. Throttled to 24h.
 # The LLM judge executes each phase on a per-job model. On the Codex provider (the default)
@@ -660,10 +660,14 @@ try {
         # "non-fatal", which would leave the canonical-dedup guard empty again). limit 500: the server's cap on
         # one search, so a full page means the set may be cut (logged below). Twin of dream-consolidate.py's
         # CANONICAL_FETCH_QUERY / CANONICAL_FETCH_LIMIT.
+        $canonicalBody = @{ query = 'canonical facts'; filters = @{ tier = 'canonical'; user_id = $DcWslUser }; limit = 500; threshold = 0.0; raw = $true }
+        $canonicalBody['query_class'] = 'canonical'
+        $canonicalBody['allow_cross_brand'] = $true
+        $canonicalBody['hook_contract_version'] = '17.0'
         $canonicalResp = Invoke-RestMethod -Uri "$($script:Mem0Url)/v1/memories/search" `
             -Method Post `
             -Headers @{'X-API-Key' = $ckeyForFetch; 'Content-Type' = 'application/json'} `
-            -Body ([System.Text.Encoding]::UTF8.GetBytes((@{ query = 'canonical facts'; filters = @{ tier = 'canonical'; user_id = $DcWslUser }; limit = 500; threshold = 0.0; raw = $true } | ConvertTo-Json -Depth 4 -Compress))) `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes(($canonicalBody | ConvertTo-Json -Depth 4 -Compress))) `
             -TimeoutSec 10
         if ($canonicalResp -and $canonicalResp.results) {
             $canonicalFacts = @($canonicalResp.results | ForEach-Object { $_.memory })
