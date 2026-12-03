@@ -66,7 +66,7 @@
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "command": "\"C:/Users/<WIN_USER>/.claude/scripts/mem0-hook-client.exe\"", "type": "command", "timeout": 5 }
+          { "command": "\"C:/Users/<WIN_USER>/.claude/scripts/mem0-hook-client.exe\"", "type": "command", "timeout": 10 }
         ]
       }
     ],

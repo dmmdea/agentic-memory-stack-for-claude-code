@@ -128,9 +128,9 @@ def main():
     for p in pts:
         pl = p.get("payload") or {}
         if pl.get("retrievable") is False: continue
-        # a superseded fact is hidden from search by the admission gate; this reads the store directly,
-        # so it applies the same rule (a PARTIAL supersession, partially_superseded_by, never hides)
-        if pl.get("superseded_by"): continue
+        # a superseded or contradicted fact is hidden from search by the admission gate;
+        # this reads the store directly, so it applies the same rule (partially_superseded_by never hides)
+        if pl.get("superseded_by") or pl.get("contradicts_canonical"): continue
         tier = pl.get("tier", "evidence")
         if tier == "evidence": continue   # plain evidence stays out of the index
         text = pl.get("data") or pl.get("memory") or ""
@@ -144,10 +144,9 @@ def main():
             "updated_at": pl.get("updated_at") or pl.get("created_at") or "",
         })
 
-    # Lead 7: highest-priority items by (tier_rank, recency)
-    def lead_sort(e):
-        return (TIER_RANK.get(e["tier"], 99), e["updated_at"])
-    lead = sorted(indexed, key=lead_sort)[:LEAD_N]
+    # Lead 7: highest-priority items by (tier_rank asc, recency desc)
+    indexed_recency = sorted(indexed, key=lambda e: e["updated_at"], reverse=True)
+    lead = sorted(indexed_recency, key=lambda e: TIER_RANK.get(e["tier"], 99))[:LEAD_N]
 
     # Full grouping: tier -> source -> [entries]
     by_tier_src = defaultdict(lambda: defaultdict(list))
@@ -227,7 +226,9 @@ def main():
     if len(out) > MAX_LINES:
         out = out[:MAX_LINES - 1]
         out.append("... (truncated at hard cap; see mem0 for full set)")
-    OUT.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp_out = OUT.with_suffix(f".md.{os.getpid()}.tmp")
+    tmp_out.write_text("\n".join(out) + "\n", encoding="utf-8")
+    os.replace(tmp_out, OUT)
     print(f"wrote {OUT} ({len(out)} lines)")
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@
 Description=AMS chain step: episode upkeep (close stale in_progress episodes, embed the vectors a cold embedder missed; daily)
 PartOf=ams-nightly.target
 After=mem0.service ams-step-dream.service
+After=ams-step-index-refresh.service
 Before=ams-step-stack-backup.service
+Before=ams-step-goal-recurrence-promote.service ams-step-goals-stale-sweep.service ams-step-episodic-reconcile.service
 
 [Service]
 Type=oneshot

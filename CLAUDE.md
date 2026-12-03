@@ -54,7 +54,9 @@ Linux **authority** runs the server side and Windows + WSL2 or Linux PCs use it 
 
 | Path | What |
 |---|---|
-| `install/` + `install.ps1` | 4-phase idempotent, operator-agnostic installer |
+| `install/` + `install.ps1` | 4-phase idempotent, operator-agnostic installer + native Linux authority & client installers |
+| `ams-store/` | Go System A auto-memory store client (`derive`, `gate`, `lint`, `sync`, `lock`, `judge-apply`) |
+| `claude-config/` | Claude Code hook helpers (`sessionstart_bundle.py`, `precompact_capture.py`, `storage-cap-check.sh`) and settings example |
 | `mem0-server/` | The FastAPI server + admission gate, tiers, episodic store, embedder shim |
 | `scripts/windows/` | PowerShell runtime: hooks, compiled UserPromptSubmit client, extractor |
 | `scripts/wsl/` | WSL-side maintenance jobs (sweeps, backups, canonize CLI) |

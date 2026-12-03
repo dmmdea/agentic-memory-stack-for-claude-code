@@ -33,6 +33,7 @@ DRY=""
 . "$REPO_ROOT/install/deploy-stamp.sh"
 
 # Operator receipt (WIN_USER / DISTRO for unit sentinels); WSL user is always $USER.
+# shellcheck disable=SC1091
 [ -f "$HOME/.mem0/stack.env" ] && . "$HOME/.mem0/stack.env"
 WSL_USER="$USER"
 WIN_USER="${MEM0_WIN_USER:-$USER}"
@@ -217,6 +218,7 @@ for src in "$REPO_ROOT"/systemd/*.service "$REPO_ROOT"/systemd/*.timer; do
     [ -f "$src" ] || continue
     unit="$(basename "$src")"
     case "$unit" in ams-*) continue ;; esac
+    case "$unit" in offline-watcher.*) continue ;; esac
     resolved="$(sed -e "s|__WSL_USER__|$WSL_USER|g" \
                     -e "s|__WIN_USER__|$WIN_USER|g" \
                     -e "s|__WSL_DISTRO__|$DISTRO|g" \

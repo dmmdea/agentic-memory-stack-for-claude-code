@@ -118,7 +118,7 @@ for src in "${SOURCE_LIST[@]}"; do
         | tar -C "$tmp" --strip-components=1 -xf - 2>/dev/null
     rcs=("${PIPESTATUS[@]}")
     ssh_rc="${rcs[0]}"; tar_rc="${rcs[1]}"
-    if [ "$tar_rc" -eq 0 ]; then
+    if [ "$ssh_rc" -eq 0 ] && [ "$tar_rc" -eq 0 ]; then
         n="$(find "$tmp" -name '*.md' | wc -l)"
         if [ "$n" -gt 0 ]; then
             rm -rf "$SNAP"; mv "$tmp" "$SNAP"

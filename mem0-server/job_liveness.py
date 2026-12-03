@@ -419,7 +419,7 @@ def job_liveness_health(mem0_dir=None, win_home=None, now_s=None,
                 out["mcp_shim_stack_version"] = str(sv) if sv else None
             else:
                 notes.append("mcp_shim_receipt: not a JSON object")
-        else:
+        elif host_kind != "native":
             notes.append("mcp_shim_receipt: missing")
     except (OSError, ValueError) as e:
         notes.append(f"mcp_shim_receipt: {e.__class__.__name__}")

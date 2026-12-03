@@ -1,4 +1,4 @@
-# codex-shim-spawn.ps1 — v0.27.1 R5: best-effort SessionStart launcher for the Codex HTTP shim.
+﻿# codex-shim-spawn.ps1 — v0.27.1 R5: best-effort SessionStart launcher for the Codex HTTP shim.
 #
 # Registered as an async SessionStart hook so the shim is warm during a session.
 #
@@ -58,6 +58,23 @@ try {
     }
 } catch { $role = '' }
 if ($role -and $role -ne 'brain') { exit 0 }
+
+# 1.43.0: on the Claude API judge provider nothing calls the Codex HTTP shim (:18792).
+$judgeProvider = if ($env:MEM0_JUDGE_PROVIDER) { $env:MEM0_JUDGE_PROVIDER.Trim().ToLowerInvariant() } else { '' }
+if (-not $judgeProvider) {
+    try {
+        $senv = [System.IO.Path]::Combine($env:USERPROFILE, '.mem0', 'stack.env')
+        if ([System.IO.File]::Exists($senv)) {
+            foreach ($ln in [System.IO.File]::ReadAllLines($senv)) {
+                if ($ln -match '^\s*MEM0_JUDGE_PROVIDER\s*=\s*(.+?)\s*$') {
+                    $judgeProvider = $Matches[1].Trim('"', "'").Trim().ToLowerInvariant()
+                    break
+                }
+            }
+        }
+    } catch {}
+}
+if ($judgeProvider -eq 'anthropic') { exit 0 }
 
 # Resolve the port (env override, else the reserved default 18792).
 $port = 18792

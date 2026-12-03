@@ -189,7 +189,8 @@ Response 200: {"results": [{"id": "<uuid>", "memory": "...", ...}]}   (+ "media_
 Response 400: empty memory; media without a media embedder, without infer=false, or not valid (base64, type, size, count)
 Response 403: tier enforcement, insight-source missing, or an insight source that is a job label sent without the service key (service-credential-required)
 Response 413: payload exceeds MAX_MEMORY_CHARS
-Response 500: Qdrant/llama-swap unreachable
+Response 500: Qdrant unreachable or unexpected server error
+Response 503: embedder/llama-swap unavailable or overloaded (`embedder_503` handler)
 Response 507: the media files could not be written under the media directory
 ```
 

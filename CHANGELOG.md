@@ -4,6 +4,97 @@ This repo is the PRIMARY source for the agentic-memory-stack product; this file 
 product's version authority as of v1.17.0 (the earlier private-side history is summarized
 in the first entries below — full pre-inversion history lives in the maintainer archive).
 
+## 1.43.0 — full-stack security, correctness, reliability, and documentation hardening (2026-12-02)
+
+Comprehensive codebase audit across the FastAPI server, Windows hooks and installers, WSL maintenance
+chain, Go `ams-store` binary, CI gates, and documentation.
+
+### Security
+
+- **Shell-quoted SSH canonize replay (`scripts/wsl/replay-ops.py`):** `_dispatch_canonize` now passes every
+  argument through `shlex.quote`, preventing remote shell injection when replaying queued canonizations over SSH.
+- **Expanded forbidden metadata keys (`mem0-server/security_invariants.py`):** blocked `_canonical_intent`,
+  `retired_at`, `data`, `memory`, `hash`, `text_lemmatized`, `user_id`, `agent_id`, `run_id`, `actor_id`,
+  `role`, `media`, and `media_embedded` from arbitrary `PATCH /metadata` mutation; guarded naive HMAC
+  timestamps cleanly (HTTP 403 instead of 500); mapped Qdrant 4xx in `fetch_current_tier` to HTTP 400.
+- **Read-path credential masking on single-item getters (`mem0-server/app.py`, `scripts/wsl/mem0-mcp-shim.py`):**
+  added opt-in `?mask=true` to `GET /v1/goals/{id}`, `GET /v1/open_questions/{id}`, and `GET /v1/episodes/{id}`,
+  and enabled it on the corresponding MCP shim tools so model reads stay masked consistently.
+- **Lockstep secret redaction hardening (`mem0-server/redact.py`, `claude-config/precompact_capture.py`,
+  `scripts/windows/memory-common.ps1`, `scripts/windows/user-prompt-lib.ps1`):** fixed greedy quote matching on
+  rule #4 (preserving following quoted prose on the same line) and multi-segment JSON key prefixes on rule #5
+  (e.g., `"CLOUDFLARE_API_TOKEN": "..."`); changed `introduces_redaction_marker` to count-based comparison so
+  a record that already carries one marker still rejects a `PUT` introducing another; scrubbed hook fixtures
+  with `Redact-Secrets` before saving.
+- **Prompt & subprocess hardening (`mem0-server/codex_shim_client.py`, `systemd/*.service`,
+  `scripts/ci/privacy-gate.py`, `scripts/wsl/mem0-mcp-shim.py`):** neutralized case/whitespace closing delimiter
+  tags in NLI and supersession prompts; stripped `MEM0_ANTHROPIC_KEY_FILE` from judge subprocess environments;
+  added `UMask=0077` to remaining systemd services; tightened `privacy-gate.py` exempt paths;
+  created MCP media staging directories with mode `0700`/`0600`.
+
+### Fixed
+
+- **Server correctness & concurrency (`mem0-server/`):**
+  - `fusion.py`: resolved `rrf()` default parameters against module globals at call time so `configure()` takes
+    effect on non-default embedding profiles.
+  - `freshness.py` & `app.py`: applied sigmoid normalization to batches with negative cross-encoder rerank
+    logits so older items never rank above newer ones; used `-inf` missing-score fallback.
+  - `app.py`: closed TOCTOU tier races under fixed-stripe locks on `PUT`, `PATCH /metadata`, and `DELETE`;
+    validated point IDs upfront; rejected blank `PUT` text; passed `text=` to `mem.update`; paginated
+    `DELETE ?cascade=true` scrolls; added `brand` scoping to hash deduplication; TTL-cached `/health/deep`
+    mojibake scans (default 300 s); moved `/v1/memories/diagnose` reranking ahead of admission; skipped
+    SQLite connection on `/v1/context/bundle` when `goal_cap <= 0` and `oq_cap <= 0`.
+  - `episodic.py` & `pair_cache.py`: closed SQLite connections via `_ClosingConnection`, ran WAL pragma once
+    per path, handled `IntegrityError` races on checkpoint upsert, preserved `started_at <= ended_at`, and
+    trimmed brand filters.
+  - `embedder_503.py`, `sparse_health.py`, `capabilities.py`, `job_liveness.py`, `episode_embeddings.py`,
+    `reranker.py`, `admission_gate.py`: registered `httpx.HTTPStatusError` in `embedder_503`, guarded warm state
+    under lock, cached the BM25 canary point ID, reported degraded Anthropic judge status when spend cap is
+    exhausted, suppressed misleading `mcp_shim_receipt` notes on native hosts, honored `shared_brands` on
+    episode fallback, guarded malformed reranker payloads, and synchronized admission log rotation and cache reloads.
+- **Windows hooks, capture & installers (`scripts/windows/`, `claude-config/`, `install/`):**
+  - `memory-common.ps1`: prevented `Drain-Mem0DeadLetter` from re-queuing `queued` outcomes infinitely; fixed
+    1 MB chunk-boundary head concatenation; relaxed `Get-TranscriptRecordText` key order and filtered
+    `<task-notification>` turns; fixed Unix outbox path in `Add-Mem0OutboxOp`.
+  - `l1a-extract.ps1`, `stop-extract.ps1`, `user-prompt-lib.ps1`, `mem0-hook-daemon.ps1`,
+    `build-hook-client.ps1`, `sessionstart-capture.ps1`, `dream-consolidate.ps1`, `codex-shim-spawn.ps1`:
+    recorded accurate judge provider/model provenance, fixed session ID resolution on PreCompact snapshots,
+    clamped `started_at <= ended_at`, eliminated pipe stdout deadlock in `Get-SessionInitiative`, aligned daemon
+    pipe timeouts (`8000 ms`) with the 10 s hook timeout, scoped daemon mutexes to the pipe name, sandboxed
+    hook-client smoke tests, skipped Codex shim spawn under Anthropic judge, and stamped `hook_contract_version: "17.0"`
+    across search/add/replay/verify callers.
+  - `claude-config/`: filtered `<task-notification>` turns in `precompact_capture.py` with PID-unique temp files;
+    fixed `storage-cap-check.sh` `_WINPROFILE` init order, shell-safe `sys.argv` passing, and URL-encoded brands;
+    closed SQLite handles in `sessionstart_bundle.py`; bumped `settings.example.json` `UserPromptSubmit` timeout to 10 s.
+  - `install/`: pruned old `2-windows-config.ps1` backups (keeping newest 3), preserved `PromotionGateMode` and
+    LF-only `settings.json` formatting; fixed `3-verify.ps1` search `limit`; honored empty `--pcloud-dir ""` and
+    cleaned dropped `ams-step-*` units in `linux-authority.sh`; supported Anthropic judge prereqs and array quoting
+    in `linux-client.sh`.
+- **WSL maintenance chain & backup/restore (`scripts/wsl/`, `systemd/`):**
+  - Hardened `semantic-dedup.py`, `autopromote_lib.py`, `dream-consolidate.py`, `decay-scan.py`,
+    `contradiction-sweep.py`, `l10-audit.py`, `memory-index-build.py`, `episodic-reconcile.py`, `ams-step.sh`,
+    `wiki-index-nightly.sh`, `ams-store-judge-apply.sh`, `stack-backup-manifest.sh`, `stack-restore.sh`,
+    `stack-promote.sh`, `ams-pcloud-copy.sh`, `deploy.sh`, and `systemd/ams-step-episode-upkeep.service` against
+    partial failures, lock/temp races, brand-scoping drift, and restore/backup edge cases.
+- **Go `ams-store` binary (`ams-store/`):**
+  - Fixed `lineFloorPlan` off-by-one boundary (`lines < store.TriggerLines`), deduplicated floor candidates,
+    removed all duplicate index records for a migrated slug, and checked post-write ghosts against remaining
+    on-disk files before deletion.
+  - Fixed `watch.go` so `LockHeld` during a hub head change does not advance `lastHead` and drop remote updates.
+  - Used unique `os.CreateTemp` + `f.Sync()` in `atomic.WriteBytes`, deterministic commit-OID tie-breaking on
+    equal machine IDs in `merge/winner.go`, non-zero exit error checking on empty conflict lists in
+    `gitx.ParseMergeTreeOutput`, case-insensitive `.md`/`MEMORY.md` checks on Windows in `store.FactFiles`,
+    zombie-process (`Z`/`X`) detection in `lock/proc_linux.go`, and lock/CLI seam hardening.
+
+### Testing, CI & Documentation
+
+- Added 7 omitted headless pytest suites to `.github/workflows/ci.yml` and enforced version/manifest/CHANGELOG
+  lockstep in `mem0-server/tests/test_docs_match_code.py`.
+- Aligned `ARCHITECTURE.md`, `CLAUDE.md`, `ams-store/README.md`, `docs/systems/ams-store.md`,
+  `docs/api-contracts.md`, `docs/flows/memory-capture.md`, `docs/flows/memory-retrieval.md`,
+  `docs/operations.md`, `docs/systems/mem0-api.md`, `docs/systems/auto-memory-maintenance.md`,
+  `docs/DEVELOPMENT.md`, `docs/TESTING.md`, and `skill/install-agentic-memory-stack/SKILL.md` with shipped behavior.
+
 ## 1.42.0 — a prompt after a pause gets its memory, and capture stops losing episodes and pasted-image prompts (2026-11-17)
 
 Found by reading five days of real use of 1.41.x: the hook and extractor logs on a PC, and the authority's

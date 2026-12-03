@@ -163,17 +163,20 @@ def recent_goal_for_brand(db_path: str, brand) -> "str | None":
         return None
     try:
         con = sqlite3.connect(db_path, timeout=2.0)  # bound the worst-case lock wait
-        con.row_factory = sqlite3.Row
-        base = (
-            "SELECT e.goal_text AS g FROM episodes e "
-            "LEFT JOIN sessions s ON e.session_id = s.session_id "
-            "WHERE e.goal_text IS NOT NULL AND TRIM(e.goal_text) <> '' "
-        )
-        if brand:
-            row = con.execute(base + "AND s.brand = ? ORDER BY e.ended_at DESC LIMIT 1", (brand,)).fetchone()
-            return row["g"] if (row and (row["g"] or "").strip()) else None
-        row = con.execute(base + "ORDER BY e.ended_at DESC LIMIT 1").fetchone()
-        return row["g"] if row else None
+        try:
+            con.row_factory = sqlite3.Row
+            base = (
+                "SELECT e.goal_text AS g FROM episodes e "
+                "LEFT JOIN sessions s ON e.session_id = s.session_id "
+                "WHERE e.goal_text IS NOT NULL AND TRIM(e.goal_text) <> '' "
+            )
+            if brand:
+                row = con.execute(base + "AND s.brand = ? ORDER BY e.ended_at DESC LIMIT 1", (brand,)).fetchone()
+                return row["g"] if (row and (row["g"] or "").strip()) else None
+            row = con.execute(base + "ORDER BY e.ended_at DESC LIMIT 1").fetchone()
+            return row["g"] if row else None
+        finally:
+            con.close()
     except Exception:
         return None
 

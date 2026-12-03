@@ -11,5 +11,6 @@ Description=Embedding-space rollback-window cleanup (operator-armed, profile- an
 # (see ARCHITECTURE.md). No installer enables the timer.
 
 [Service]
+UMask=0077
 Type=oneshot
 ExecStart=/bin/bash %h/.mem0/egemma-rollback-prune.sh

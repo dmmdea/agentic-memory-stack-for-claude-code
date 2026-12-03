@@ -311,6 +311,10 @@ def test_the_constants_are_the_active_spaces():
         fusion.configure(*ep.get("egemma-300m").fusion)
         assert (fusion.RRF_K, fusion.RRF_W_BM25) == (2.0, 0.4)
         assert fusion.health({"bound": True})["constants"] == {"k": 2.0, "w_bm25": 0.4, "w_entity": 0.25}
+        # rrf() must resolve its default parameters against module globals at call time
+        out_300m = fusion.rrf(_pool(0.9, 0.8), {}, {}, threshold=0.0, top_k=10)
+        ratio_300m = out_300m[1]["score"] / out_300m[0]["score"]
+        assert ratio_300m == pytest.approx((1 / 4.0) / (1 / 3.0))
         with pytest.raises(ValueError):
             fusion.configure(0, 0.4, 0.25)
     finally:

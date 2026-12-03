@@ -102,8 +102,8 @@ type migratedLookup struct {
 	h judge.HistoryMigrated
 }
 
-func (m migratedLookup) MigratedID(_ store.Store, slug string) (string, bool, error) {
-	id, ok := m.h.MigratedFor(slug)
+func (m migratedLookup) MigratedID(st store.Store, slug string) (string, bool, error) {
+	id, ok := m.h.MigratedForWorkspace(st.Workspace, slug)
 	return id, ok, nil
 }
 

@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import logging
 import threading
+import time
 import uuid as _uuid
 import datetime as _dt
 from pathlib import Path
@@ -637,8 +638,13 @@ _ADD_FORBIDDEN_META = {"retrievable", "expires_at", "created_at", "tier_actor",
 # The key is the canonical UUID spelling: Qdrant resolves the hyphenated, simple, braced and
 # urn:uuid spellings (any case) of one id to the same point, so keying on the raw path string
 # gave one record several locks and let a differently spelled request escape the serialization.
-_MID_LOCKS: dict = {}
-_MID_LOCKS_GUARD = threading.Lock()
+# 1.43.0: fixed-size striped lock table (256 locks) keyed by canonical UUID so memory stays
+# O(1) across long uptimes while still serializing every concurrent write for the same record.
+_MID_LOCK_STRIPES = tuple(threading.Lock() for _ in range(256))
+_REDACT_LOG_LOCK = threading.Lock()
+_RETRIEVAL_LOG_LOCK = threading.Lock()
+_MOJIBAKE_CACHE_LOCK = threading.Lock()
+_MOJIBAKE_CACHE: dict = {"ts": 0.0, "result": None}
 
 def _mid_lock_key(mid) -> str:
     try:
@@ -657,11 +663,8 @@ def _is_point_id(mid) -> bool:
 
 def _mid_write_lock(mid):
     key = _mid_lock_key(mid)
-    with _MID_LOCKS_GUARD:
-        lk = _MID_LOCKS.get(key)
-        if lk is None:
-            lk = _MID_LOCKS[key] = threading.Lock()
-        return lk
+    idx = int.from_bytes(hashlib.blake2b(key.encode("utf-8"), digest_size=2).digest(), "big") % len(_MID_LOCK_STRIPES)
+    return _MID_LOCK_STRIPES[idx]
 
 # AMS-01 (2026-08-07): in-process daily carry-over counters (MEM-8 pattern,
 # zero I/O). Invocation proof on /health/deep that the repaired PUT path is
@@ -747,20 +750,21 @@ def _record_would_redact(counts: dict) -> None:
         if not counts:
             return
         log_path = Path.home() / ".mem0" / "redaction-counter.jsonl"
-        if log_path.exists() and log_path.stat().st_size > 10 * 1024 * 1024:
-            for i in range(5, 0, -1):
-                src = log_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else log_path
-                dst = log_path.with_suffix(f".jsonl.{i}")
-                if i == 5:
-                    dst.unlink(missing_ok=True)
-                if src.exists():
-                    src.rename(dst)
-        with _secure_open(log_path) as f:
-            f.write(json.dumps({
-                "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-                "total": sum(counts.values()),
-                "rules": counts,
-            }) + "\n")
+        with _REDACT_LOG_LOCK:
+            if log_path.exists() and log_path.stat().st_size > 10 * 1024 * 1024:
+                for i in range(5, 0, -1):
+                    src = log_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else log_path
+                    dst = log_path.with_suffix(f".jsonl.{i}")
+                    if i == 5:
+                        dst.unlink(missing_ok=True)
+                    if src.exists():
+                        src.rename(dst)
+            with _secure_open(log_path) as f:
+                f.write(json.dumps({
+                    "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                    "total": sum(counts.values()),
+                    "rules": counts,
+                }) + "\n")
     except Exception:
         log.warning("redaction counter failed (non-fatal)", exc_info=True)
 
@@ -1039,14 +1043,16 @@ def _find_existing_by_hash(text: str, user_id: str, metadata: Optional[dict]) ->
         must: list = [{"key": "hash", "match": {"value": hashlib.md5(text.encode()).hexdigest()}}]
         if user_id:
             must.append({"key": "user_id", "match": {"value": user_id}})
-        for _k in ("workspace", "project"):
+        for _k in ("brand", "workspace", "project"):
             _v = (metadata or {}).get(_k)
+            if isinstance(_v, str):
+                _v = _v.strip()
             if _v:
                 must.append({"key": _k, "match": {"value": _v}})
             else:
-                # symmetric: no workspace on the incoming write => match only points that also
-                # have none. Without this the filter degenerates to (hash, user_id) and a
-                # brand-neutral write collapses onto a branded record.
+                # symmetric: no brand/workspace/project on the incoming write => match only points
+                # that also have none. Without this the filter degenerates and a brand-neutral
+                # write collapses onto a branded record (or vice versa).
                 must.append({"is_empty": {"key": _k}})
         # Never dedup onto a record retrieval already hides — NOOPing onto it would bury the
         # incoming fact too. Buried = contradicts_canonical set, superseded, or retrievable=false.
@@ -1423,16 +1429,31 @@ def health_deep() -> dict:
     if not _sl.get("ok"):
         out["ok"] = False
     # AMS-10 (2026-08-07): CP437 mojibake corpus tripwire — informational,
-    # never flips ok (Test-MemoryStack WARNs on hits>0). Qdrant has no regex
-    # filter, so this is a client-side scroll — measured ~0.2s on the live
-    # corpus; the page cap bounds growth and `scanned` stays honest about it.
+    # never flips ok (Test-MemoryStack WARNs on hits>0). 1.43.0: TTL-cached
+    # (default 300s, MEM0_MOJIBAKE_CACHE_TTL_S=0 disables cache) so routine
+    # /health/deep probes do not full-scroll 26k+ points on every call.
     def _mj_scroll(offset, limit):
         return mem.vector_store.client.scroll(
             mem.vector_store.collection_name,
             with_payload=list(PAYLOAD_KEYS), with_vectors=False,
             limit=limit, offset=offset,
         )
-    out["checks"]["mojibake"] = mojibake_health(_mj_scroll)
+    try:
+        _mj_ttl = float(os.environ.get("MEM0_MOJIBAKE_CACHE_TTL_S", "300"))
+    except ValueError:
+        _mj_ttl = 300.0
+    _now_mono = time.monotonic()
+    _mj_res = None
+    if _mj_ttl > 0:
+        with _MOJIBAKE_CACHE_LOCK:
+            if _MOJIBAKE_CACHE["result"] is not None and (_now_mono - _MOJIBAKE_CACHE["ts"]) < _mj_ttl:
+                _mj_res = dict(_MOJIBAKE_CACHE["result"], cached=True)
+    if _mj_res is None:
+        _mj_res = mojibake_health(_mj_scroll)
+        with _MOJIBAKE_CACHE_LOCK:
+            _MOJIBAKE_CACHE["ts"] = _now_mono
+            _MOJIBAKE_CACHE["result"] = dict(_mj_res)
+    out["checks"]["mojibake"] = _mj_res
     # AMS-01 (2026-08-07): carry-over counters — informational invocation proof.
     _put_carryover_bump()  # roll the date on idle days so 'date' stays current
     out["checks"]["put_carryover_today"] = dict(_put_carryover_today)
@@ -1962,21 +1983,23 @@ def _search_core(b: SearchIn, _route: str = "search", _defer_log: Optional[dict]
             except (TypeError, ValueError):
                 _kappa = 1.0
             now_utc = _dt.datetime.now(_dt.timezone.utc)
-            for r in results["results"]:
+            from freshness import _sigmoid as _freshness_sigmoid
+            _op_bases = [
+                float(r["rerank_score"]) if r.get("rerank_score") is not None else (
+                    float(r["score"]) if r.get("score") is not None else 0.0
+                )
+                for r in results["results"]
+            ]
+            _op_use_sigmoid = any(b < 0.0 for b in _op_bases)
+            for r, _raw_base in zip(results["results"], _op_bases):
                 created = (r.get("metadata") or {}).get("created_at") or r.get("created_at")
                 if not created:
                     continue
                 try:
                     c_dt = _dt.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
                     age_days = max(0.0, (now_utc - c_dt).total_seconds() / 86400.0)
-                    # v1.0 R5: Weibull freshness w = exp(-ln2*(age/eta)^kappa) (kappa=1.0
-                    # default == the v0.18 exp(-age/eta*ln2); no regression). Pure fn in
-                    # freshness.py (unit-tested without a server).
                     decay = _freshness_weight(age_days, float(_eta_days), _kappa)
-                    # v0.18 MED-4: explicit None checks (was falsy-or chain) —
-                    # a legitimate rerank_score of 0.0 must be preserved, not
-                    # fall through to the raw vector score.
-                    base_score = r["rerank_score"] if r.get("rerank_score") is not None else (r.get("score") if r.get("score") is not None else 0.0)
+                    base_score = _freshness_sigmoid(_raw_base) if _op_use_sigmoid else _raw_base
                     r["operational_recency_score"] = base_score * decay
                     r["freshness_weight"] = round(decay, 6)  # R5 observability (retrieval log)
                 except (ValueError, TypeError):
@@ -1986,7 +2009,7 @@ def _search_core(b: SearchIn, _route: str = "search", _defer_log: Optional[dict]
             # Re-sort by operational_recency_score descending (records without it sort last)
             if any("operational_recency_score" in r for r in results["results"]):
                 results["results"].sort(
-                    key=lambda x: x.get("operational_recency_score", -1.0), reverse=True
+                    key=lambda x: x.get("operational_recency_score", float("-inf")), reverse=True
                 )
             results["query_class"] = "operational"
     elif qclass == "canonical":
@@ -2163,23 +2186,19 @@ def _write_retrieval_row(retrieval_record: dict) -> None:
     """Append one row to ~/.mem0/retrieval-log.jsonl (rotating at 10 MB). Never raises."""
     try:
         log_path = Path.home() / ".mem0" / "retrieval-log.jsonl"
-        # Rotate at 10MB — move to .1 through .5, drop .5 if it exists.
-        # v0.20 Phase E (L11): unlink the DST (.5) before renaming .4 into it —
-        # the old code unlinked SRC (.4) at i==5, so .4 vanished each cycle and
-        # .5 never existed. Windows-rename-safe by induction: dst is always
-        # vacated before each rename. (Identical fix in admission_gate.py.)
-        if log_path.exists() and log_path.stat().st_size > 10 * 1024 * 1024:
-            for i in range(5, 0, -1):
-                src = log_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else log_path
-                dst = log_path.with_suffix(f".jsonl.{i}")
-                if i == 5:
-                    dst.unlink(missing_ok=True)
-                if src.exists():
-                    src.rename(dst)
-        # v0.18 MED-10: _secure_open enforces chmod 600 at creation (also covers
-        # the fresh file created after the 10MB rotation above).
-        with _secure_open(log_path) as _lf:
-            _lf.write(json.dumps(retrieval_record) + "\n")
+        with _RETRIEVAL_LOG_LOCK:
+            if log_path.exists() and log_path.stat().st_size > 10 * 1024 * 1024:
+                for i in range(5, 0, -1):
+                    src = log_path.with_suffix(f".jsonl.{i - 1}") if i > 1 else log_path
+                    dst = log_path.with_suffix(f".jsonl.{i}")
+                    if i == 5:
+                        dst.unlink(missing_ok=True)
+                    if src.exists():
+                        src.rename(dst)
+            # v0.18 MED-10: _secure_open enforces chmod 600 at creation (also covers
+            # the fresh file created after the 10MB rotation above).
+            with _secure_open(log_path) as _lf:
+                _lf.write(json.dumps(retrieval_record) + "\n")
     except Exception:
         log.exception("retrieval logging failed (non-fatal)")
 
@@ -2491,14 +2510,7 @@ def diagnose_memory(b: DiagnoseIn, x_api_key: Optional[str] = Header(None)):
                       "created_at": payload.get("created_at")}
         scope = {"user_id": user_id, "brand": b.brand,
                  "allow_cross_brand": b.allow_cross_brand}
-        # WP-4: same stamp-target resolution as the live gate, or the verdict diverges from what
-        # search really does (a stamp against a demoted target is ignored there).
-        _stamp = target_meta.get("contradicts_canonical")
-        adm = default_policy_for_class(qc).evaluate(
-            adm_record, scope, qc,
-            stamp_tiers=(_resolve_stamp_tiers([_stamp]) if _stamp else None))
-        # -- probe 4: rerank delta, bounded to the overfetch-sized pool
-        # (review: NEVER the 500-pool — multi-minute CPU) --
+        # -- probe 4: rerank delta (before admission so relevance_floor sees rerank_score) --
         rerank_probe = {"requested": bool(b.rerank), "ran": False,
                         "pre_rank": None, "post_rank": None}
         if b.rerank and dense_rank is not None and dense_rank <= overfetch_limit:
@@ -2513,6 +2525,11 @@ def diagnose_memory(b: DiagnoseIn, x_api_key: Optional[str] = Header(None)):
                     rerank_probe["post_rank"] = _i + 1
                     adm_record["rerank_score"] = _r.get("rerank_score")
                     break
+        # -- probe 3: admission gate (after rerank so relevance_floor matches live search) --
+        _stamp = target_meta.get("contradicts_canonical")
+        adm = default_policy_for_class(qc).evaluate(
+            adm_record, scope, qc,
+            stamp_tiers=(_resolve_stamp_tiers([_stamp]) if _stamp else None))
         # -- probe 5: freshness weight (same env knobs as the live path) --
         freshness = None
         created = target_meta.get("created_at") or payload.get("created_at")
@@ -2611,6 +2628,10 @@ def update(
     auth(x_api_key)
     from security_invariants import require_service_credential
     _service_verified = require_service_credential(actor, x_ams_service_key)
+    if not _is_point_id(mid):
+        raise HTTPException(400, f"update: invalid memory_id {mid!r} (expected UUID)")
+    if not (b.text and b.text.strip()):
+        raise HTTPException(400, "update: text must be non-empty")
     if len(b.text) > MAX_MEMORY_CHARS:
         raise HTTPException(413, f"update: text exceeds {MAX_MEMORY_CHARS}-char cap (got {len(b.text)})")
     # v0.17 Phase A: canonical/insight tier write-path gate
@@ -2664,6 +2685,22 @@ def update(
                 f"blind update would destroy custom metadata: {str(e)[:120]}",
             )
         _pre_payload = dict(_pre_pts[0].payload or {}) if _pre_pts else {}
+        # 1.43.0 TOCTOU close: re-check the tier under the per-record lock so a concurrent
+        # promotion to canonical/insight cannot be overwritten by an unsigned PUT.
+        _locked_tier = _pre_payload.get("tier") if _pre_pts else None
+        if _pre_pts and _locked_tier != current_tier and _locked_tier in ("canonical", "insight"):
+            if not x_user_direct_token:
+                raise HTTPException(
+                    409,
+                    f"update: record tier changed to {_locked_tier!r} during write (concurrent promotion); "
+                    "retry with an HMAC user-direct token",
+                )
+        if _locked_tier == "canonical" and is_imperative_canonical(b.text.strip()):
+            raise HTTPException(
+                422,
+                "canonical is declarative facts only; rephrase as a fact, not a standing order. "
+                f"(detected imperative phrasing in: {b.text.strip()[:80]!r})",
+            )
         # Search and bundle results carry credential-shaped spans masked. Text built from such a
         # result and PUT back would overwrite the stored span with the mask, so it is refused unless
         # the caller says the scrub is deliberate; a read by id is never masked. 409, not 503: the
@@ -2681,7 +2718,8 @@ def update(
             # then overwrites its own keys (data/hash/text_lemmatized/created_at/
             # updated_at), so preservation is ATOMIC in the upsert — no restore
             # window, and carry-over can never poison the recomputed values.
-            result = mem.update(memory_id=mid, data=b.text,
+            # 1.43.0: mem0 2.x uses text= (data= is deprecated and spams warnings).
+            result = mem.update(memory_id=mid, text=b.text,
                                 metadata=(_carryover or None))
             _put_carryover_bump(puts=1)
             # 1.35.0: mem0 re-embedded the new text alone; a media memory gets its interleaved vector
@@ -3050,8 +3088,10 @@ def update_metadata(
     consolidators) counts only with the service key, checked BEFORE assert_writable, whose
     trusted-actor early return skips the HMAC gate."""
     auth(x_api_key)
-    from security_invariants import require_service_credential
+    from security_invariants import require_service_credential, fetch_current_tier
     _service_verified = require_service_credential(b.actor, x_ams_service_key)
+    if not _is_point_id(mid):
+        raise HTTPException(400, f"metadata update: invalid memory_id {mid!r} (expected UUID)")
     if "tier" in b.metadata:
         raise HTTPException(400, "use PATCH /v1/memories/{id}/tier to change tier")
     if not b.metadata:
@@ -3077,13 +3117,25 @@ def update_metadata(
     merged = dict(b.metadata)
     merged["updated_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
     try:
-        # AMS-01/F4: serialize against a concurrent PUT's read-modify-write.
+        # AMS-01/F4 + 1.43.0 TOCTOU close: serialize against concurrent PUT/tier changes
+        # and re-check the tier under the lock before mutating payload.
         with _mid_write_lock(mid):
+            _locked_tier = fetch_current_tier(mem.vector_store.client, mem.vector_store.collection_name, mid)
+            if _locked_tier != current_tier and _locked_tier in ("canonical", "insight"):
+                if not x_user_direct_token:
+                    raise HTTPException(
+                        409,
+                        f"metadata update: record tier changed to {_locked_tier!r} during write; "
+                        "retry with an HMAC user-direct token",
+                    )
+                authorize_metadata_patch(_locked_tier, b.actor, b.metadata.keys(), service_verified=_service_verified)
             mem.vector_store.client.set_payload(
                 collection_name=mem.vector_store.collection_name,
                 payload=merged,
                 points=[mid],
             )
+    except HTTPException:
+        raise
     except Exception as e:
         log.exception("metadata update failed")
         raise _upstream_error(e)
@@ -3297,7 +3349,7 @@ def count_goals_endpoint(x_api_key: Optional[str] = Header(None)):
 
 
 @app.get("/v1/goals/{goal_id}")
-def get_goal_endpoint(goal_id: int, x_api_key: Optional[str] = Header(None)):
+def get_goal_endpoint(goal_id: int, mask: bool = Query(False), x_api_key: Optional[str] = Header(None)):
     """Fetch a single goal by integer id."""
     auth(x_api_key)
     try:
@@ -3305,7 +3357,7 @@ def get_goal_endpoint(goal_id: int, x_api_key: Optional[str] = Header(None)):
             g = _episodic_get_goal(conn, goal_id)
         if not g:
             raise HTTPException(404, f"goal {goal_id} not found")
-        return g
+        return _mask_list_read([g], key=_GOAL_TEXT_KEYS)[0] if mask else g
     except HTTPException:
         raise
     except Exception as e:
@@ -3709,7 +3761,7 @@ def count_open_questions_endpoint(x_api_key: Optional[str] = Header(None)):
 
 
 @app.get("/v1/open_questions/{oq_id}")
-def get_open_question_endpoint(oq_id: int, x_api_key: Optional[str] = Header(None)):
+def get_open_question_endpoint(oq_id: int, mask: bool = Query(False), x_api_key: Optional[str] = Header(None)):
     """Fetch a single open question by integer id."""
     auth(x_api_key)
     try:
@@ -3717,7 +3769,7 @@ def get_open_question_endpoint(oq_id: int, x_api_key: Optional[str] = Header(Non
             oq = _episodic_get_open_question(conn, oq_id)
         if not oq:
             raise HTTPException(404, f"open_question {oq_id} not found")
-        return oq
+        return _mask_list_read([oq], key=_OQ_TEXT_KEYS)[0] if mask else oq
     except HTTPException:
         raise
     except Exception as e:
@@ -4080,36 +4132,22 @@ def context_bundle(b: ContextBundleIn, x_api_key: Optional[str] = Header(None)):
             log.exception("bundle: raw-trace fallback failed (non-fatal)")
             _raw_fallback_bump(errors=1)
 
-    # 3) open goals (5) + 4) open frontier questions (3)
-    try:
-        with _episodic_connect() as conn:
-            # v0.21 Phase A (M2): fail closed on an unknown-brand session —
-            # serve only brand-neutral (NULL-brand) goals/OQ, mirroring the
-            # memory Layer-2 brand gate, so cross-brand goals/questions never
-            # leak into an unrecognized session.
-            # v0.22 Pillar 1: ADDITIONALLY scope by the session's initiative —
-            # the request's initiative + cross-cutting (NULL) rows only — so a
-            # goal/OQ from another initiative under the SAME brand never bleeds
-            # in. initiative=None (unknown initiative) leaves it unscoped, exactly
-            # as before. Initiative scoping is additive to the brand gate, not a
-            # replacement: both fail-closed semantics still apply.
-            # Normalize brand once so a whitespace-only brand collapses to unknown
-            # (fail-closed) before deriving only_brand_neutral — `not "  "` is False
-            # otherwise, dropping the gate to admit-all (audit MED, goals/OQ variant).
-            _bb = b.brand.strip() if isinstance(b.brand, str) else b.brand
-            # WP-4: never serve a session its OWN goals/open questions (they are minted from the
-            # session you are in, so they were echoed straight back: 41 % of prompts), and rank what
-            # is left by how recently an episode touched it rather than by priority alone.
-            # 1.37.0: a cap of 0 means the section is off (SQLite reads LIMIT 0 as none, but a
-            # negative or missing cap must not turn into an unbounded listing).
-            out["goals"] = _episodic_list_goals(conn, status="open", brand=_bb, only_brand_neutral=(not _bb), initiative=b.initiative, limit=_tp["goal_cap"], exclude_session_id=b.session_id, rank_by_recency=True) if _tp.get("goal_cap", 0) > 0 else []
-            out["open_questions"] = _episodic_list_open_questions(conn, status="open", brand=_bb, only_brand_neutral=(not _bb), initiative=b.initiative, limit=_tp["oq_cap"], exclude_session_id=b.session_id, rank_by_recency=True) if _tp.get("oq_cap", 0) > 0 else []
-            out["goals"] = _mask_read_items(out["goals"], key=_GOAL_TEXT_KEYS)
-            out["open_questions"] = _mask_read_items(out["open_questions"], key=_OQ_TEXT_KEYS)
-    except Exception:
-        log.exception("bundle: goals/open_questions failed (non-fatal)")
-        out.setdefault("goals", [])
-        out.setdefault("open_questions", [])
+    # 3) open goals + 4) open frontier questions (skip SQLite entirely when both caps are 0)
+    if _tp.get("goal_cap", 0) > 0 or _tp.get("oq_cap", 0) > 0:
+        try:
+            with _episodic_connect() as conn:
+                _bb = b.brand.strip() if isinstance(b.brand, str) else b.brand
+                out["goals"] = _episodic_list_goals(conn, status="open", brand=_bb, only_brand_neutral=(not _bb), initiative=b.initiative, limit=_tp["goal_cap"], exclude_session_id=b.session_id, rank_by_recency=True) if _tp.get("goal_cap", 0) > 0 else []
+                out["open_questions"] = _episodic_list_open_questions(conn, status="open", brand=_bb, only_brand_neutral=(not _bb), initiative=b.initiative, limit=_tp["oq_cap"], exclude_session_id=b.session_id, rank_by_recency=True) if _tp.get("oq_cap", 0) > 0 else []
+                out["goals"] = _mask_read_items(out["goals"], key=_GOAL_TEXT_KEYS)
+                out["open_questions"] = _mask_read_items(out["open_questions"], key=_OQ_TEXT_KEYS)
+        except Exception:
+            log.exception("bundle: goals/open_questions failed (non-fatal)")
+            out.setdefault("goals", [])
+            out.setdefault("open_questions", [])
+    else:
+        out["goals"] = []
+        out["open_questions"] = []
     return out
 
 
@@ -4138,10 +4176,19 @@ def create_episode(b: EpisodeIn, background_tasks: BackgroundTasks, x_api_key: O
                     conn, b.session_id, b.goal, b.summary,
                     b.ended_at, (b.message_count or 0),
                     commit=False,
+                    started_at=b.started_at,
                 )
                 if b.linked_memory_ids:
-                    for mid in b.linked_memory_ids:
-                        _episodic_add_link(conn, episode_id, "produced_evidence", mid, "mem0", commit=False)
+                    existing_links = {
+                        r[0] for r in conn.execute(
+                            "SELECT target_id FROM episode_links WHERE episode_id = ? AND relation = 'produced_evidence'",
+                            (episode_id,),
+                        ).fetchall()
+                    }
+                    for mid in dict.fromkeys(b.linked_memory_ids):
+                        if mid not in existing_links:
+                            _episodic_add_link(conn, episode_id, "produced_evidence", mid, "mem0", commit=False)
+                            existing_links.add(mid)
                 _episodic_end_session(conn, b.session_id, b.ended_at, (b.message_count or 0), commit=False)
 
                 # v0.16: process advanced_goals / blocked_goals / open_questions
@@ -4335,7 +4382,7 @@ def list_episodes(
 
 
 @app.get("/v1/episodes/{episode_id}")
-def get_episode_endpoint(episode_id: int, x_api_key: Optional[str] = Header(None)):
+def get_episode_endpoint(episode_id: int, mask: bool = Query(False), x_api_key: Optional[str] = Header(None)):
     """Fetch a single episode by integer id, including linked mem0 memory IDs."""
     auth(x_api_key)
     try:
@@ -4343,7 +4390,7 @@ def get_episode_endpoint(episode_id: int, x_api_key: Optional[str] = Header(None
             ep = _episodic_get(conn, episode_id)
         if not ep:
             raise HTTPException(404, f"episode {episode_id} not found")
-        return ep
+        return _mask_list_read([ep], key=_EPISODE_TEXT_KEYS)[0] if mask else ep
     except HTTPException:
         raise
     except Exception as e:
@@ -4372,8 +4419,10 @@ def delete(
     v0.17 Phase F.1: X-User-Direct-Nonce for replay protection; cascade=true for delete_linked.
     1.32.5: a privileged actor label needs the service key (require_service_credential)."""
     auth(x_api_key)
-    from security_invariants import require_service_credential
+    from security_invariants import require_service_credential, fetch_current_tier
     _service_verified = require_service_credential(actor, x_ams_service_key)
+    if not _is_point_id(mid):
+        raise HTTPException(400, f"delete: invalid memory_id {mid!r} (expected UUID)")
     # v0.17 Phase A: canonical/insight tier write-path gate (runs BEFORE the Qdrant retrieve below
     # so the 403 fires fast without fetching the payload a second time — assert_writable fetches
     # the tier internally; we accept the cost of one extra Qdrant retrieve for the prior_payload
@@ -4443,23 +4492,29 @@ def delete(
                 if _cid in _visited:
                     continue
                 _visited.add(_cid)
-                # Find points that have superseded_by == _cid in payload
+                # Find points that have superseded_by == _cid in payload (paginated)
                 try:
-                    scroll_result = mem.vector_store.client.scroll(
-                        collection_name=mem.vector_store.collection_name,
-                        scroll_filter={
-                            "must": [{"key": "superseded_by", "match": {"value": _cid}}]
-                        },
-                        with_payload=True,
-                        with_vectors=False,
-                        limit=100,
-                    )
-                    ancestors = scroll_result[0] if scroll_result else []
-                    for anc in ancestors:
-                        anc_id = str(anc.id)
-                        if anc_id not in _visited:
-                            chain_ids.append(anc_id)
-                            _to_visit.append(anc_id)
+                    _scroll_offset = None
+                    while True:
+                        scroll_result = mem.vector_store.client.scroll(
+                            collection_name=mem.vector_store.collection_name,
+                            scroll_filter={
+                                "must": [{"key": "superseded_by", "match": {"value": _cid}}]
+                            },
+                            with_payload=True,
+                            with_vectors=False,
+                            limit=100,
+                            offset=_scroll_offset,
+                        )
+                        ancestors = scroll_result[0] if scroll_result else []
+                        for anc in ancestors:
+                            anc_id = str(anc.id)
+                            if anc_id not in _visited:
+                                chain_ids.append(anc_id)
+                                _to_visit.append(anc_id)
+                        _scroll_offset = scroll_result[1] if (scroll_result and len(scroll_result) > 1) else None
+                        if _scroll_offset is None or not ancestors:
+                            break
                 except Exception:
                     log.warning("H11: could not scroll supersession chain for %s; continuing", _cid)
         except Exception:
@@ -4511,9 +4566,19 @@ def delete(
             except Exception as e:
                 log.warning("H11: cascade delete of chain member %s failed: %s", _linked_id, e)
 
-    # Delete the root memory (also the only delete when cascade=False)
+    # Delete the root memory (serialized under _mid_write_lock with TOCTOU tier re-check)
     try:
-        result = mem.delete(memory_id=mid)
+        with _mid_write_lock(mid):
+            _locked_tier = fetch_current_tier(mem.vector_store.client, mem.vector_store.collection_name, mid)
+            if _locked_tier != prior_tier and _locked_tier in ("canonical", "insight") and not x_user_direct_token:
+                raise HTTPException(
+                    409,
+                    f"delete: record tier changed to {_locked_tier!r} during delete (concurrent promotion); "
+                    "retry with an HMAC user-direct token",
+                )
+            result = mem.delete(memory_id=mid)
+    except HTTPException:
+        raise
     except Exception as e:
         log.exception("delete failed")
         raise _upstream_error(e)

@@ -153,3 +153,13 @@ def test_durable_freshness_prefers_rerank_score_over_raw():
     items = [_item("ev", "evidence", score=0.2, rerank=0.9, age_days=0)]
     apply_durable_freshness(items, 365, 1.0, _NOW)
     assert abs(items[0]["durable_freshness_score"] - 0.9) < 0.02  # rerank wins, fresh ~ full weight
+
+
+def test_durable_freshness_negative_rerank_logits_do_not_invert():
+    """Cross-encoder logits can be negative; older items must decay DOWN, never UP."""
+    fresh = _item("fresh", "evidence", score=0.5, rerank=-2.0, age_days=0)
+    stale = _item("stale", "evidence", score=0.5, rerank=-2.0, age_days=730)
+    items = [stale, fresh]
+    apply_durable_freshness(items, 365, 1.0, _NOW)
+    assert [i["id"] for i in items] == ["fresh", "stale"]
+    assert items[0]["durable_freshness_score"] > items[1]["durable_freshness_score"] > 0.0

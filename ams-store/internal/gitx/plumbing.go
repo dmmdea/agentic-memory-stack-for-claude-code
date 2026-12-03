@@ -480,12 +480,18 @@ func ParseMergeTreeOutput(stdout string, exitCode int) (MergeTreeOutput, error) 
 	for i, ln := range rest {
 		if strings.TrimSpace(ln) == "" {
 			out.Advisory = strings.TrimRight(strings.Join(rest[i+1:], "\n"), "\n")
+			if exitCode != 0 && len(out.Conflicted) == 0 {
+				return out, fmt.Errorf("merge-tree exited %d without reporting any conflicted paths: this git's output shape is not the one ams-store parses", exitCode)
+			}
 			return out, nil
 		}
 		out.Conflicted = append(out.Conflicted, ln)
 	}
 	// No blank line at all: a clean merge prints the oid and stops.
-	if exitCode != 0 && len(out.Conflicted) > 0 {
+	if exitCode != 0 {
+		if len(out.Conflicted) == 0 {
+			return out, fmt.Errorf("merge-tree exited %d without reporting any conflicted paths: this git's output shape is not the one ams-store parses", exitCode)
+		}
 		return out, fmt.Errorf("merge-tree reported conflicts but produced no advisory section: this git's output shape is not the one ams-store parses")
 	}
 	return out, nil

@@ -103,7 +103,8 @@ fi
 if [ "$GUARD" = 1 ] && [ -f "$stamp" ]; then
     now="${AMS_GUARD_NOW:-$(date +%s)}"
     sched="${AMS_CHAIN_SCHEDULE:-03:00}"
-    last="$(cat "$stamp" 2>/dev/null || echo 0)"
+    last="$(cat "$stamp" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
     # python3, not `date -d`: the boundary arithmetic must read the same on GNU and uutils date.
     boundary="$(python3 - "$now" "$sched" <<'PY'
 import datetime as dt, sys
@@ -128,8 +129,8 @@ fi
 # corpus - and an empty user_id is refused by the authority per REQUEST, so without this every
 # migration fails on its own and the night still reads as green.
 if [ -z "${MEM0_USER_ID:-}" ] && [ -s "$HOME/.mem0/stack.env" ]; then
-    MEM0_USER_ID="$(sed -n 's/^MEM0_DEFAULT_USER_ID=//p' "$HOME/.mem0/stack.env" | head -n1)"
-    [ -n "$MEM0_USER_ID" ] || MEM0_USER_ID="$(sed -n 's/^MEM0_WSL_USER=//p' "$HOME/.mem0/stack.env" | head -n1)"
+    MEM0_USER_ID="$(sed -n 's/^MEM0_DEFAULT_USER_ID=//p' "$HOME/.mem0/stack.env" | head -n1 | tr -d '\r' | sed -e 's/^[[:space:]"'\'']*//' -e 's/[[:space:]"'\'']*$//')"
+    [ -n "$MEM0_USER_ID" ] || MEM0_USER_ID="$(sed -n 's/^MEM0_WSL_USER=//p' "$HOME/.mem0/stack.env" | head -n1 | tr -d '\r' | sed -e 's/^[[:space:]"'\'']*//' -e 's/[[:space:]"'\'']*$//')"
     [ -n "$MEM0_USER_ID" ] && export MEM0_USER_ID
 fi
 # The embedding space travels with the stack too (mem0-server/embedder_profile.py): a chain step runs
@@ -145,6 +146,7 @@ fi
 # receipted 1,834,879,975 ms for a 2 s step).
 t0=${EPOCHREALTIME//[!0-9]/}
 err="$(mktemp)"; outlog="$(mktemp)"; AMS_OUTCOME_FILE="$(mktemp)"; export AMS_OUTCOME_FILE
+trap 'rm -f "$err" "$outlog" "$AMS_OUTCOME_FILE"' EXIT
 # stderr is captured synchronously, then echoed: a `2> >(tee …)` substitution is not waited
 # for and the receipt read raced it (review 2026-09-10: 2 of 5000 lines landed in the note).
 # stdout goes through a plain pipe into tee, which IS waited for: it streams to the journal as
@@ -152,9 +154,8 @@ err="$(mktemp)"; outlog="$(mktemp)"; AMS_OUTCOME_FILE="$(mktemp)"; export AMS_OU
 "$@" 2>"$err" | tee "$outlog"; rc=${PIPESTATUS[0]}
 cat "$err" >&2
 ms=$(( (${EPOCHREALTIME//[!0-9]/} - t0) / 1000 ))
-okflag="$(finalize_receipt "$rc" "$ms" "$AMS_OUTCOME_FILE" "$err" "$outlog")"
+okflag="$(finalize_receipt "$rc" "$ms" "$AMS_OUTCOME_FILE" "$err" "$outlog")" || okflag=false
 if [ "$rc" -eq 0 ] && [ "$okflag" = true ]; then
     [ "$STAMP" = 1 ] && date +%s > "$stamp"
 fi
-rm -f "$err" "$outlog" "$AMS_OUTCOME_FILE"
 exit "$rc"

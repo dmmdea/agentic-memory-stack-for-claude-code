@@ -737,14 +737,14 @@ if ($key -and -not $TmsIsReplica) {
                     # redeploy of app.py that drops the apply_admission wiring, which every
                     # other INVARIANTS row missed (I6 tests the separate F.1.2 filter).
                     try {
-                        $admBody = @{query=$probeText; filters=@{user_id='test-inv-healthcheck'}; limit=10; threshold=0.1; rerank=$false} | ConvertTo-Json
+                        $admBody = @{query=$probeText; filters=@{user_id='test-inv-healthcheck'}; limit=10; threshold=0.1; rerank=$false; hook_contract_version='17.0'} | ConvertTo-Json
                         $admDefault = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post `
                             -Body ([System.Text.Encoding]::UTF8.GetBytes($admBody)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 20
                         $defaultIds = @($admDefault.results | ForEach-Object { $_.id })
                         if ($defaultIds -contains $probeMid) {
                             Add-Check 'INVARIANTS' 'admission gate' 'FAIL' 'admission gate not filtering tier=canonical from default search'
                         } else {
-                            $admCanonBody = @{query=$probeText; filters=@{user_id='test-inv-healthcheck'}; limit=10; threshold=0.1; rerank=$false; query_class='canonical'} | ConvertTo-Json
+                            $admCanonBody = @{query=$probeText; filters=@{user_id='test-inv-healthcheck'}; limit=10; threshold=0.1; rerank=$false; query_class='canonical'; hook_contract_version='17.0'} | ConvertTo-Json
                             $admCanon = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post `
                                 -Body ([System.Text.Encoding]::UTF8.GetBytes($admCanonBody)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 20
                             $canonIds = @($admCanon.results | ForEach-Object { $_.id })
@@ -901,7 +901,7 @@ if ($key -and -not $TmsIsReplica) {
 # I5: search filters retrievable=false correctly (retired records excluded)
 if ($key) {
     try {
-        $srBody = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; rerank=$false} | ConvertTo-Json
+        $srBody = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; rerank=$false; hook_contract_version='17.0'} | ConvertTo-Json
         $sr = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post `
             -Body ([System.Text.Encoding]::UTF8.GetBytes($srBody)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 20
         $count = if ($sr.results) { @($sr.results).Count } else { 0 }
@@ -914,7 +914,7 @@ if ($key) {
 # I6: search excludes _canonical_intent by default
 if ($key) {
     try {
-        $srBody = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; rerank=$false} | ConvertTo-Json
+        $srBody = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; rerank=$false; hook_contract_version='17.0'} | ConvertTo-Json
         $sr = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post `
             -Body ([System.Text.Encoding]::UTF8.GetBytes($srBody)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 20
         $ciLeaked = @($sr.results | Where-Object { ($_.metadata).'_canonical_intent' -eq $true }).Count
@@ -951,7 +951,7 @@ if ($key -and -not $TmsIsReplica) {
 # I8: rerank=True search wiring
 if ($key) {
     try {
-        $body = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; rerank=$true} | ConvertTo-Json
+        $body = @{query='health probe'; filters=@{user_id=$TmsWslUser}; limit=5; threshold=0.1; hook_contract_version='17.0'; rerank=$true} | ConvertTo-Json
         $r = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post `
             -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 30
         $reranked = $r.reranked
@@ -1131,7 +1131,7 @@ try {
     } elseif (-not (Select-String -Path $scHook -Pattern 'query_class.*canonical' -Quiet)) {
         Add-Check 'INVARIANTS' 'canonical surfacing (R-surface)' 'WARN' 'SessionStart hook fetches canonical via the LIST endpoint (lossy) - drops canonical facts outside the top-N window; repoint to query_class=canonical search'
     } elseif ($key) {
-        $surfBody = @{ query='canonical ground-truth facts'; query_class='canonical'; threshold=0; limit=50; rerank=$false; filters=@{ tier='canonical'; user_id=$TmsWslUser; brand=$surfBrand } } | ConvertTo-Json
+        $surfBody = @{ query='canonical ground-truth facts'; query_class='canonical'; threshold=0; limit=50; rerank=$false; hook_contract_version='17.0'; filters=@{ tier='canonical'; user_id=$TmsWslUser; brand=$surfBrand } } | ConvertTo-Json
         try {
             $surf = Invoke-RestMethod -Uri "$TmsAuthorityUrl/v1/memories/search" -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($surfBody)) -ContentType 'application/json' -Headers @{'X-API-Key'=$key} -TimeoutSec 15
             $surfCount = @($surf.results | Where-Object { $_.metadata.tier -eq 'canonical' }).Count

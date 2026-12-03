@@ -121,7 +121,10 @@ def judge_transport() -> str:
 # $CREDENTIALS_DIRECTORY. Codex needs CODEX_HOME, HOME and PATH, none of these. Dropping the
 # variables removes the pointer, not the files (the same user can still list its runtime dir), so
 # this narrows the easy path; the sandbox is the real boundary.
-_JUDGE_ENV_DROP = ("CREDENTIALS_DIRECTORY", "MEM0_API_KEY_FILE", "MEM0_KEY", "MEM0_API_KEY")
+_JUDGE_ENV_DROP = (
+    "CREDENTIALS_DIRECTORY", "MEM0_API_KEY_FILE", "MEM0_KEY", "MEM0_API_KEY",
+    "MEM0_ANTHROPIC_KEY_FILE",
+)
 
 
 def judge_env(base: Optional[dict] = None) -> dict:
@@ -378,13 +381,18 @@ _NLI_INSTRUCTION = (
 )
 
 _NLI_TEXT_MAX_CHARS = 4000  # MAX_MEMORY_CHARS — payloads never legally exceed it
+_DELIM_CLOSE_RE = re.compile(r"</\s*(statement_[ab]|older_fact|newer_fact)\b[^>]*>", re.I)
+
+
+def _neutralize_delimiters(text: str) -> str:
+    return _DELIM_CLOSE_RE.sub(lambda m: f"<{m.group(1).lower()}>", str(text)[:_NLI_TEXT_MAX_CHARS])
 
 
 def build_nli_prompt(statement_a: str, statement_b: str) -> str:
     """Instruction-first NLI prompt; the texts go in delimiter blocks with their own
     closing-tag collisions neutralized so embedded text cannot break out of its block."""
-    a = str(statement_a)[:_NLI_TEXT_MAX_CHARS].replace("</statement_a>", "<statement_a>")
-    b = str(statement_b)[:_NLI_TEXT_MAX_CHARS].replace("</statement_b>", "<statement_b>")
+    a = _neutralize_delimiters(statement_a)
+    b = _neutralize_delimiters(statement_b)
     return (
         f"{_NLI_INSTRUCTION}\n\n"
         "Does statement B contradict statement A? Compare only their factual claims.\n"
@@ -466,8 +474,8 @@ def build_supersession_prompt(older_fact: str, newer_fact: str) -> str:
     """Instruction-first HIDE-decision prompt for the evidence-sweep. Older/newer texts go in
     delimiter blocks with their own closing-tag collisions neutralized so embedded text cannot
     break out of its block (same injection-defense contract as build_nli_prompt)."""
-    o = str(older_fact)[:_NLI_TEXT_MAX_CHARS].replace("</older_fact>", "<older_fact>")
-    n = str(newer_fact)[:_NLI_TEXT_MAX_CHARS].replace("</newer_fact>", "<newer_fact>")
+    o = _neutralize_delimiters(older_fact)
+    n = _neutralize_delimiters(newer_fact)
     return (
         f"{_SUPERSESSION_INSTRUCTION}\n\n"
         f"<older_fact>\n{o}\n</older_fact>\n"

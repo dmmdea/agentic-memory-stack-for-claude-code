@@ -1,25 +1,28 @@
 # Testing
 
-The product test suite lives in three places:
+The product test suite lives in six places:
 
 | Location | What it covers | Runner |
 |---|---|---|
 | `mem0-server/tests/` | server units (admission gate, canary, tier parity, redaction, shims, script contracts) | pytest |
 | `claude-config/tests/` | the deployed hook helpers (PreCompact capture, SessionStart bundle, storage-cap advisory) | pytest (needs bash) |
 | `scripts/windows/tests/` | Windows hook libs, installer parity, hook daemon/client, gates | Pester 5 (Windows) |
-| `scripts/wsl/test_ship_log_*.py` | ship-log classifier/reclassifier | pytest |
+| `scripts/wsl/` & `scripts/wsl/tests/` | ship-log classifier/reclassifier, wiki index, step receipts, backup retention | pytest |
+| `scripts/tests/` | dependency floors, docs-gate guard, upgrade check | pytest |
+| `ams-store/` | Go System A store client (derive, merge, sync, lock, gate, lint, judge-apply) | `go test ./... -count=1` |
 
 ## Headless (CI) subset
 
 CI runs the subset that needs **no live stack** — see the explicit list in
-`.github/workflows/ci.yml` (`tests` job) and the `pester` job. Dependencies:
-Python 3.12+ with `pytest httpx fastapi fastmcp`; Windows with Pester 5.
+`.github/workflows/ci.yml` (`tests`, `pester`, and `ams-store-go-*` jobs). Dependencies:
+Python 3.12+ with `pytest httpx fastapi fastmcp jsonschema numpy`; Go 1.24+; Windows with Pester 5.
 
 ```bash
 # `python` does not exist on a stock Ubuntu/WSL box — use python3, or the stack venv
 # (~/apps/mem0-server/.venv/bin/python) which already has the dependencies.
-python3 -m pip install pytest httpx fastapi fastmcp
+python3 -m pip install pytest httpx fastapi fastmcp jsonschema numpy
 python3 -m pytest -q mem0-server/tests/test_admission_gate.py  # etc. — see ci.yml for the full list
+(cd ams-store && go vet ./... && go test ./... -count=1)
 ```
 
 ```powershell
@@ -38,12 +41,14 @@ for some suites the Codex CLI). Run them on a box with the stack installed:
 python3 -m pytest -q mem0-server/tests   # every mem0-server suite, live ones included
 ```
 
-`mem0-server/tests/` is **not** the whole repo. Two more pytest trees exist and are not
+`mem0-server/tests/` is **not** the whole repo. Three more pytest trees plus the Go suite exist and are not
 collected by the command above — run them explicitly:
 
 ```bash
 python3 -m pytest -q claude-config/tests    # hook-side: bundle, precompact, storage-cap
-python3 -m pytest -q scripts/wsl            # ship-log classifier / reclassifier
+python3 -m pytest -q scripts/wsl            # ship-log, wiki index, step receipts, backup retention
+python3 -m pytest -q scripts/tests          # dependency floors, docs-gate guard, upgrade check
+(cd ams-store && go test ./... -count=1)    # Go System A store client
 ```
 
 `test_egemma_embedder.py` additionally needs the `mem0` package installed

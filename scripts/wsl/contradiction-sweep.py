@@ -1231,9 +1231,13 @@ def _drop_queue_lines(path, should_drop, removed_out: Optional[list] = None) -> 
                 else:
                     kept.append(s)
         if removed:
-            with p.open("w", encoding="utf-8") as f:
+            tmp = p.with_suffix(f".jsonl.{os.getpid()}.tmp")
+            with tmp.open("w", encoding="utf-8") as f:
                 for ln in kept:
                     f.write(ln + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
         return removed
     except OSError:
         return 0
@@ -1376,8 +1380,8 @@ def run_promote(mem0_http: httpx.Client, memory_id: str) -> int:
     ok = stamp_candidate(mem0_http, memory_id, _iso_now(), contradicts=str(canonical_id),
                          justification="human-confirmed promote from review queue", pending=False)
     if ok:
-        # outstanding-only review count; the stale record for the same memory is a different question
-        remove_from_review_queue(str(REVIEW_QUEUE), memory_id, exclude_kinds=(STALE_KIND,))
+        # outstanding-only review count; keep stale and supersede lines for the same memory intact
+        remove_from_review_queue(str(REVIEW_QUEUE), memory_id, exclude_kinds=(STALE_KIND, "supersede"))
         print(f"contradiction-sweep: --promote {memory_id}: ENFORCED (hidden) vs canonical "
               f"{canonical_id} — human-confirmed", flush=True)
         return 0
@@ -1427,25 +1431,31 @@ def run_unstamp(mem0_http: httpx.Client, memory_id: str) -> int:
         return 1
     meta = before.get("metadata") or {}
     stamp = meta.get("contradicts_canonical")
+    pending_stamp = meta.get("contradicts_canonical_pending")
     print(f"contradiction-sweep: --unstamp {memory_id} BEFORE: "
           f"contradicts_canonical={stamp!r} "
+          f"contradicts_canonical_pending={pending_stamp!r} "
           f"contradiction_checked_at={meta.get('contradiction_checked_at')!r} "
           f"tier={before.get('tier')!r} memory={str(before.get('memory'))[:80]!r}",
           flush=True)
-    if not stamp:
+    if not stamp and not pending_stamp:
         print(f"contradiction-sweep: --unstamp {memory_id}: no "
               f"contradicts_canonical stamp present — nothing to clear", flush=True)
         return 0
     checked_at = _iso_now()
+    clear_meta: dict = {"contradiction_checked_at": checked_at}
+    if stamp:
+        clear_meta["contradicts_canonical"] = None
+    if pending_stamp:
+        clear_meta["contradicts_canonical_pending"] = None
     try:
         r = mem0_http.patch(
             f"{MEM0}/v1/memories/{memory_id}/metadata",
-            json={"metadata": {"contradicts_canonical": None,
-                               "contradiction_checked_at": checked_at},
+            json={"metadata": clear_meta,
                   "actor": ACTOR,
                   "reason": (f"manual unstamp via --unstamp — operator-cleared "
                              f"false-positive YES stamp (was "
-                             f"contradicts_canonical={stamp})")},
+                             f"contradicts_canonical={stamp}, pending={pending_stamp})")},
             timeout=10.0,
         )
     except httpx.HTTPError as e:
@@ -2054,7 +2064,10 @@ def run_resolve_supersede(args, dry_run: bool) -> int:
             print(f"contradiction-sweep: resolve-supersede REFUSED/FAIL — mem0={r.status_code} "
                   f"body={r.text[:200]}", flush=True)
             return 1
-        removed = remove_from_review_queue(str(REVIEW_QUEUE), loser, exclude_kinds=(STALE_KIND,))
+        removed = _drop_queue_lines(
+            str(REVIEW_QUEUE),
+            lambda rec: rec.get("memory_id") == loser and (rec.get("kind") or "") == "supersede",
+        )
         print(f"contradiction-sweep: RESOLVED — {loser} superseded_by={winner} "
               f"({removed} review-queue line(s) dequeued)", flush=True)
         _append_summary({"mode": "resolve-supersede", "dry_run": False,

@@ -154,3 +154,20 @@ def test_api_contracts_names_exactly_the_keyless_endpoints():
     headings = "\n".join(ln for ln in text.splitlines() if ln.startswith("### "))
     for m, p in keyless:
         assert f"{m} {p}" in headings, f"api-contracts.md has no section for {m} {p}"
+
+
+def test_version_files_and_changelog_are_in_lockstep():
+    """VERSION, plugin manifests, CHANGELOG head, and SHIM_STACK_VERSION must agree."""
+    import json
+    ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ver), f"invalid VERSION: {ver!r}"
+    plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin["version"] == ver, f"plugin.json version {plugin['version']!r} != VERSION {ver!r}"
+    mkt = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    assert mkt["metadata"]["version"] == ver
+    assert all(p["version"] == ver for p in mkt["plugins"])
+    shim_src = (REPO_ROOT / "scripts" / "wsl" / "mem0-mcp-shim.py").read_text(encoding="utf-8")
+    m = re.search(r'^SHIM_STACK_VERSION\s*=\s*"([^"]+)"', shim_src, re.M)
+    assert m and m.group(1) == ver, f"SHIM_STACK_VERSION != VERSION {ver!r}"
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert re.search(rf"^## \[?{re.escape(ver)}\]?(?:\s|—|-|$)", changelog, re.M), f"CHANGELOG.md missing heading for {ver}"

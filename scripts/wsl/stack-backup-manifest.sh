@@ -187,6 +187,7 @@ cat > "$MANIFEST.tmp" <<EOF
     "l10_flags": $(mf "l10-flags-$TS.jsonl"),
     "l10_state": $(mf "l10-state-$TS.json"),
     "promote_review": $(mf "promote-review-$TS.jsonl"),
+    "contradiction_dismissed": $(mf "contradiction-dismissed-$TS.jsonl"),
     "stale_worksheet": $(mf "stale-worksheet-$TS.jsonl"),
     "qdrant_episodes": $(mf "qcol-episodes-$TS.snapshot"),
     "qdrant_entities": $(mf "qcol-entities-$TS.snapshot"),

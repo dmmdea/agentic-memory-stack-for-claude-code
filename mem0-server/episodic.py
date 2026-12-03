@@ -210,17 +210,36 @@ END;
 # Connection helpers
 # ---------------------------------------------------------------------------
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection whose context manager commits/rolls back AND closes on exit.
+
+    Standard sqlite3.Connection.__exit__ only ends the transaction without closing the
+    file descriptor, leaving WAL read-marks pinned until GC. Direct (non-`with`) callers
+    still get a normal Connection they can close explicitly."""
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
+_WAL_INITIALIZED_PATHS: set[str] = set()
+
+
 def _connect_to(db_path: Path) -> sqlite3.Connection:
     """Open connection to *db_path* with WAL mode + sqlite3.Row factory.
 
-    Context-manager friendly: use ``with _connect_to(path) as conn:``.
-    The caller is responsible for commits (autocommit is OFF for DML; DDL
-    inside executescript auto-commits per SQLite spec).
+    Context-manager friendly: ``with _connect_to(path) as conn:`` commits/rolls back
+    and closes the connection on exit.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
+    key = str(db_path.resolve())
+    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False,
+                           factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if key not in _WAL_INITIALIZED_PATHS:
+        conn.execute("PRAGMA journal_mode=WAL")
+        _WAL_INITIALIZED_PATHS.add(key)
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -389,8 +408,12 @@ def create_session(
             transcript_path = COALESCE(excluded.transcript_path, sessions.transcript_path),
             brand           = COALESCE(excluded.brand, sessions.brand),
             workspace       = COALESCE(excluded.workspace, sessions.workspace),
-            project         = COALESCE(excluded.project, sessions.project)
-            -- started_at NOT updated: first-write value sticks (H4 fix)
+            project         = COALESCE(excluded.project, sessions.project),
+            started_at      = CASE
+                WHEN sessions.started_at IS NULL THEN excluded.started_at
+                WHEN excluded.started_at IS NOT NULL AND excluded.started_at < sessions.started_at THEN excluded.started_at
+                ELSE sessions.started_at
+            END
         """,
         (session_id, started_at, transcript_path, brand, workspace, project),
     )
@@ -631,24 +654,47 @@ def upsert_in_progress_episode(
         )
         action = "updated"
     else:
-        # INSERT new in_progress episode (episodes table has no message_count column)
+        # INSERT new in_progress episode (episodes table has no message_count column).
+        # 1.43.0: uq_episodes_one_in_progress can raise IntegrityError under concurrent
+        # UserPromptSubmit hooks — retry as UPDATE on the winning row instead of 500.
         summary = (prompt_text[:300] if prompt_text else "") or ""
-        cur = conn.execute(
-            """
-            INSERT INTO episodes (
-                session_id, started_at, ended_at,
-                goal_text, summary_text, state
-            ) VALUES (?, ?, ?, '', ?, 'in_progress')
-            """,
-            (session_id, now, now, summary),
-        )
-        episode_id = _lastrowid(cur)
-        # Track first prompt on session
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO episodes (
+                    session_id, started_at, ended_at,
+                    goal_text, summary_text, state
+                ) VALUES (?, ?, ?, '', ?, 'in_progress')
+                """,
+                (session_id, now, now, summary),
+            )
+            episode_id = _lastrowid(cur)
+            action = "created"
+        except sqlite3.IntegrityError:
+            row = conn.execute(
+                """
+                SELECT id, summary_text
+                FROM episodes
+                WHERE session_id = ? AND state = 'in_progress'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+            if not row:
+                raise
+            episode_id = row["id"]
+            new_summary = _append_running_summary(row["summary_text"], prompt_text[:200] if prompt_text else None)
+            conn.execute(
+                "UPDATE episodes SET ended_at = ?, summary_text = ? WHERE id = ?",
+                (now, new_summary, episode_id),
+            )
+            action = "updated"
+        # Track prompt on session
         conn.execute(
             "UPDATE sessions SET message_count = COALESCE(message_count, 0) + 1 WHERE session_id = ?",
             (session_id,),
         )
-        action = "created"
 
     if commit:
         conn.commit()
@@ -663,6 +709,7 @@ def finalize_episode(
     ended_at: str,
     message_count: int,
     commit: bool = True,
+    started_at: str | None = None,
 ) -> int:
     """Finalize the latest in_progress episode for session_id → state='complete'.
 
@@ -670,13 +717,17 @@ def finalize_episode(
     from 'in_progress' to 'complete' with the final extracted goal/summary.
 
     If no in_progress episode exists for the session, inserts a new complete row
-    (backward compat path for direct API callers).
+    (backward compat path for direct API callers). Always guarantees
+    ``started_at <= ended_at`` even when a catch-up window finishes an episode
+    whose checkpoint started later than the window's last record.
 
     Returns the episode_id.
     """
+    eff_start = started_at if (started_at and started_at <= ended_at) else ended_at
+
     row = conn.execute(
         """
-        SELECT id FROM episodes
+        SELECT id, started_at FROM episodes
         WHERE session_id = ? AND state = 'in_progress'
         ORDER BY id DESC LIMIT 1
         """,
@@ -685,14 +736,16 @@ def finalize_episode(
 
     if row:
         episode_id = row["id"]
+        cur_start = row["started_at"]
+        clamped_start = cur_start if (cur_start and cur_start <= eff_start) else eff_start
         conn.execute(
             """
             UPDATE episodes
             SET state = 'complete', goal_text = ?, summary_text = ?,
-                ended_at = ?
+                started_at = ?, ended_at = ?
             WHERE id = ?
             """,
-            (goal_text, summary_text, ended_at, episode_id),
+            (goal_text, summary_text, clamped_start, ended_at, episode_id),
         )
         # Store final message_count on the session row (that's where it lives)
         if message_count:
@@ -706,7 +759,7 @@ def finalize_episode(
         # If a complete row was written within the last 10s, UPDATE it instead of inserting.
         recent_complete = conn.execute(
             """
-            SELECT id, ended_at FROM episodes
+            SELECT id, started_at, ended_at FROM episodes
             WHERE session_id = ? AND state = 'complete'
             ORDER BY id DESC LIMIT 1
             """,
@@ -728,13 +781,15 @@ def finalize_episode(
         if _within_duplicate_window:
             # UPDATE existing complete row rather than inserting a duplicate
             episode_id = recent_complete["id"]
+            cur_start = recent_complete["started_at"]
+            clamped_start = cur_start if (cur_start and cur_start <= eff_start) else eff_start
             conn.execute(
                 """
                 UPDATE episodes
-                SET goal_text = ?, summary_text = ?, ended_at = ?
+                SET goal_text = ?, summary_text = ?, started_at = ?, ended_at = ?
                 WHERE id = ?
                 """,
-                (goal_text, summary_text, ended_at, episode_id),
+                (goal_text, summary_text, clamped_start, ended_at, episode_id),
             )
             if message_count:
                 conn.execute(
@@ -750,7 +805,7 @@ def finalize_episode(
                     goal_text, summary_text, state
                 ) VALUES (?, ?, ?, ?, ?, 'complete')
                 """,
-                (session_id, ended_at, ended_at, goal_text, summary_text),
+                (session_id, eff_start, ended_at, goal_text, summary_text),
             )
             episode_id = _lastrowid(cur)
             if message_count:
@@ -1263,7 +1318,8 @@ def recent(
     carry the newest ``ended_at``. The running summary of a row that is not ``complete`` is scrubbed
     of machine segments (``scrub_running_summary``); a finished row is returned as stored.
     """
-    if brand:
+    brand_clean = brand.strip() if isinstance(brand, str) else brand
+    if brand_clean:
         rows = conn.execute(
             """
             SELECT e.*, s.brand, s.workspace, s.project
@@ -1273,7 +1329,7 @@ def recent(
             ORDER BY e.ended_at DESC
             LIMIT ?
             """,
-            (brand, state, state, limit),
+            (brand_clean, state, state, limit),
         ).fetchall()
     else:
         rows = conn.execute(
@@ -1547,9 +1603,10 @@ def search_open_questions(
     if status and status != "all":
         sql += " AND oq.status = ?"
         args.append(status)
-    if brand is not None:
+    brand_clean = brand.strip() if isinstance(brand, str) else brand
+    if brand_clean:
         sql += " AND oq.brand = ?"
-        args.append(brand)
+        args.append(brand_clean)
     sql += " ORDER BY fts.rank LIMIT ?"
     args.append(limit)
     cur = conn.execute(sql, args)

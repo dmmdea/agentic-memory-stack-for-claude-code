@@ -2,5 +2,6 @@
 Description=Daily agentic memory stack snapshot
 
 [Service]
+UMask=0077
 Type=oneshot
 ExecStart=/bin/bash %h/apps/mem0-scripts/stack-backup.sh

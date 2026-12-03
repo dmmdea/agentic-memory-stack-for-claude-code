@@ -514,3 +514,18 @@ def test_a_wrong_service_key_is_no_proof(signing, service_key):
     call, ledger = _handler(store)
     assert _status(call, "insight", actor="dream-consolidator", service_key="s" * 63 + "t") == 403
     assert store.writes == []
+
+
+def test_metadata_forbidden_keys_block_internal_and_intent_fields():
+    for key in ("_canonical_intent", "data", "memory", "hash", "text_lemmatized",
+                "user_id", "media", "retired_at"):
+        assert key in si.METADATA_FORBIDDEN_KEYS, f"{key} must be forbidden on PATCH /metadata"
+
+
+def test_naive_hmac_timestamp_is_rejected_with_400(signing):
+    naive_ts = "2026-12-02T12:00:00"
+    nonce = str(uuid.uuid4())
+    tok = _sign(signing, naive_ts, nonce, "promote", "mid-1", "test")
+    with pytest.raises(fastapi.HTTPException) as e:
+        si.validate_hmac_user_direct("mid-1", "promote", "test", tok, naive_ts, x_user_direct_nonce=nonce)
+    assert e.value.status_code == 400

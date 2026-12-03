@@ -182,9 +182,11 @@ EPISODIC_FILE=$(mfile episodic_db)
 L10FLAGS_FILE=$(mfile l10_flags)
 L10STATE_FILE=$(mfile l10_state)
 PRQ_FILE=$(mfile promote_review)
+DISMISSED_FILE=$(mfile contradiction_dismissed)
 WS_FILE=$(mfile stale_worksheet)
 CLAUDE_SETTINGS_FILE=$(mfile claude_settings)
 MEDIA_FILE=$(mfile media)
+QDRANT_ENTITIES_FILE=$(mfile qdrant_entities)
 
 echo "--- Manifest contents ---"
 echo "  app_version    : $MANIFEST_APP_VERSION"
@@ -320,9 +322,21 @@ if [ -f "$SNAP_PATH" ] && [ -s "$SNAP_PATH" ]; then
     if [ "$upload_status" = "ok" ]; then
         echo "Qdrant snapshot upload: OK"
     else
-        echo "WARN: Qdrant snapshot upload response: $upload_resp" >&2
-        echo "WARN: Continuing (restore may be partial)." >&2
-        WARNS=$((WARNS+1))
+        echo "ERROR: Qdrant snapshot upload failed: $upload_resp" >&2
+        exit 1
+    fi
+    if [ -n "$QDRANT_ENTITIES_FILE" ] && [ -f "$BACKUP_DIR/$QDRANT_ENTITIES_FILE" ] && [ -s "$BACKUP_DIR/$QDRANT_ENTITIES_FILE" ]; then
+        ENT_COL="${TARGET_COLLECTION}_entities"
+        echo "Uploading secondary entities snapshot $QDRANT_ENTITIES_FILE to $ENT_COL ..."
+        ent_resp=$(curl -sS -X POST "$QDRANT_BASE/collections/$ENT_COL/snapshots/upload?priority=snapshot" \
+            -H 'Content-Type: multipart/form-data' -F "snapshot=@$BACKUP_DIR/$QDRANT_ENTITIES_FILE" 2>&1)
+        ent_st=$(echo "$ent_resp" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo "error")
+        if [ "$ent_st" = "ok" ]; then
+            echo "Qdrant entities snapshot upload: OK ($ENT_COL)"
+        else
+            echo "WARN: Qdrant entities snapshot upload failed: $ent_resp" >&2
+            WARNS=$((WARNS+1))
+        fi
     fi
 
     # Verify restored point count (allow +-10 tolerance for in-flight writes)
@@ -454,6 +468,16 @@ if [ -n "$WS_FILE" ] && [ -f "$BACKUP_DIR/$WS_FILE" ]; then
         echo "stale-paths worksheet restored to: $DST"
     else
         rm -f "$DST.tmp"; echo "WARN: worksheet staging FAILED" >&2; WARNS=$((WARNS+1))
+    fi
+fi
+if [ -n "$DISMISSED_FILE" ] && [ -f "$BACKUP_DIR/$DISMISSED_FILE" ]; then
+    echo ""
+    echo "--- Step 5d2: contradiction-dismissed ledger restore ---"
+    DST="$HOME/.mem0/contradiction-dismissed-restore.jsonl"
+    if cp "$BACKUP_DIR/$DISMISSED_FILE" "$DST.tmp" && mv "$DST.tmp" "$DST"; then
+        echo "contradiction-dismissed ledger restored to: $DST"
+    else
+        rm -f "$DST.tmp"; echo "WARN: contradiction-dismissed staging FAILED" >&2; WARNS=$((WARNS+1))
     fi
 fi
 if [ -n "$CLAUDE_SETTINGS_FILE" ] && [ -f "$BACKUP_DIR/$CLAUDE_SETTINGS_FILE" ]; then
@@ -609,6 +633,7 @@ echo "  $HOME/.mem0/tier-ledger-restore.jsonl"
 [ -f "$HOME/.mem0/audit-flags-restore.jsonl" ]      && echo "  $HOME/.mem0/audit-flags-restore.jsonl"
 [ -f "$HOME/.mem0/l10-state-restore.json" ]         && echo "  $HOME/.mem0/l10-state-restore.json"
 [ -f "$HOME/.mem0/contradiction-promote-review-restore.jsonl" ] && echo "  $HOME/.mem0/contradiction-promote-review-restore.jsonl"
+[ -f "$HOME/.mem0/contradiction-dismissed-restore.jsonl" ]      && echo "  $HOME/.mem0/contradiction-dismissed-restore.jsonl"
 [ -f "$HOME/.mem0/stale-paths-worksheet-restore.jsonl" ]        && echo "  $HOME/.mem0/stale-paths-worksheet-restore.jsonl"
 echo "  $TARGET_EPISODIC"
 echo ""
@@ -616,7 +641,7 @@ echo "Next steps:"
 echo "  - Validate manually before promoting to production paths."
 echo ""
 echo "  H10: To promote episodic.db to production use stack-promote.sh (NOT cp):"
-echo "    bash scripts/wsl/stack-promote.sh --snapshot $(basename $TARGET_EPISODIC .db | sed 's/episodic-restore-//')   # from your stack repo"
+echo "    bash scripts/wsl/stack-promote.sh --snapshot $SNAPSHOT_TS   # from your stack repo"
 echo ""
 echo "  WARNING: Do NOT manually 'cp $TARGET_EPISODIC $HOME/.mem0/episodic.db' —"
 echo "  use stack-promote.sh which stops services, backs up the live DB, runs integrity_check,"

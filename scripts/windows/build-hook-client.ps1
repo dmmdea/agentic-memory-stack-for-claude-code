@@ -1,4 +1,4 @@
-# build-hook-client.ps1 — v0.20 A.6: compile + smoke-gate + install the
+﻿# build-hook-client.ps1 — v0.20 A.6: compile + smoke-gate + install the
 # compiled thin UserPromptSubmit client (mem0-hook-client.cs -> .exe).
 #
 # WHY A GATE: settings.json points the UserPromptSubmit hook at ONE command —
@@ -46,14 +46,21 @@ function Test-HookClientSmoke {
     # (no checkpoint debris); a corrupted exe fails at Process.Start or returns
     # non-zero. Returns $true/$false, never throws.
     param([string]$ExePath, [int]$TimeoutMs = 20000)
+    $smokeHome = $null
     try {
         if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
+        # 1.43.0: sandbox USERPROFILE and pipe name so build-time smoke tests never write
+        # 'ERROR: fallback script missing' lines into the live user-prompt-extract.log.
+        $smokeHome = Join-Path ([System.IO.Path]::GetTempPath()) ('ams-hook-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $smokeHome -Force | Out-Null
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $ExePath
         $psi.UseShellExecute = $false
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables['USERPROFILE'] = $smokeHome
+        $psi.EnvironmentVariables['MEM0_HOOK_PIPE'] = 'ams-smoke-nonexistent-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         $p = [System.Diagnostics.Process]::Start($psi)
         $p.StandardInput.Write('{"hook_event_name":"build-smoke"}')
         $p.StandardInput.Close()
@@ -66,6 +73,11 @@ function Test-HookClientSmoke {
         $null = $outTask.Result; $null = $errTask.Result
         return ($p.ExitCode -eq 0)
     } catch { return $false }
+    finally {
+        if ($smokeHome -and (Test-Path -LiteralPath $smokeHome)) {
+            Remove-Item -LiteralPath $smokeHome -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 if ($SmokeOnly) {

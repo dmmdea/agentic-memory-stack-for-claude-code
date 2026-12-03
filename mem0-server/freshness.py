@@ -50,6 +50,14 @@ def freshness_weight(age_days: float, eta_days: float, kappa: float) -> float:
 DURABLE_DECAY_TIERS = frozenset({"evidence"})
 
 
+def _sigmoid(x: float) -> float:
+    """Numerically stable logistic map (-inf, +inf) -> (0, 1) for raw negative reranker logits."""
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
+
+
 def apply_durable_freshness(items, eta_days, kappa, now, decay_tiers=DURABLE_DECAY_TIERS):
     """v0.29.4 item 1 / R5: tier-scoped Weibull freshness for the DURABLE read path.
 
@@ -61,12 +69,21 @@ def apply_durable_freshness(items, eta_days, kappa, now, decay_tiers=DURABLE_DEC
     one record was decayed (and the list re-sorted); False leaves the original order intact.
 
     Pure (no I/O / no server). base score = rerank_score if present (explicit None check so a
-    legitimate 0.0 is kept) else score else 0.0 — mirrors the operational block in app.py."""
+    legitimate 0.0 is kept) else score else 0.0 — mirrors the operational block in app.py.
+    When any item carries a negative base score (raw cross-encoder logits), every base in the
+    batch is mapped through sigmoid into (0, 1) before multiplying by decay so that multiplying
+    a negative logit by a small decay cannot push a stale irrelevant hit above a fresh one."""
+    bases = [
+        float(r["rerank_score"]) if r.get("rerank_score") is not None else (
+            float(r["score"]) if r.get("score") is not None else 0.0
+        )
+        for r in items
+    ]
+    use_sigmoid = any(b < 0.0 for b in bases)
     any_decayed = False
-    for r in items:
+    for r, raw_base in zip(items, bases):
         meta = r.get("metadata") or {}
-        base = r["rerank_score"] if r.get("rerank_score") is not None else (
-            r.get("score") if r.get("score") is not None else 0.0)
+        base = _sigmoid(raw_base) if use_sigmoid else raw_base
         if meta.get("tier") in decay_tiers:
             created = meta.get("created_at") or r.get("created_at")
             decay = 1.0
@@ -83,5 +100,5 @@ def apply_durable_freshness(items, eta_days, kappa, now, decay_tiers=DURABLE_DEC
         else:
             r["durable_freshness_score"] = base
     if any_decayed:
-        items.sort(key=lambda x: x.get("durable_freshness_score", -1.0), reverse=True)
+        items.sort(key=lambda x: x.get("durable_freshness_score", float("-inf")), reverse=True)
     return any_decayed

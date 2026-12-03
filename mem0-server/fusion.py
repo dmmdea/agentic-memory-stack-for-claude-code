@@ -79,8 +79,14 @@ def _rank_positive(values: Dict[str, float]) -> Dict[str, int]:
 
 def rrf(semantic_results: List[Dict[str, Any]], bm25_scores: Dict[str, float],
         entity_boosts: Dict[str, float], threshold: float, top_k: int,
-        k: float = RRF_K, w_bm25: float = RRF_W_BM25, w_entity: float = RRF_W_ENTITY,
+        k: Optional[float] = None, w_bm25: Optional[float] = None, w_entity: Optional[float] = None,
         explain: bool = False) -> List[Dict[str, Any]]:
+    if k is None:
+        k = RRF_K
+    if w_bm25 is None:
+        w_bm25 = RRF_W_BM25
+    if w_entity is None:
+        w_entity = RRF_W_ENTITY
     pool = []
     for r in semantic_results:
         mid = r.get("id")

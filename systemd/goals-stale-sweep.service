@@ -3,6 +3,7 @@ Description=Weekly stale-goal sweeper (flags stale goals, auto-abandons the ones
 After=network-online.target
 
 [Service]
+UMask=0077
 Type=oneshot
 # --auto-abandon is standing, SCOPED by the script itself — never manual goals, and only past 90 days of
 # inactivity (--abandon-days default). Reporting still flags at --stale-days.

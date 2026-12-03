@@ -155,6 +155,13 @@ jobs:
             mem0-server/tests/test_live_guard.py \
             mem0-server/tests/test_home_isolation.py \
             mem0-server/tests/test_test_cleanup.py \
+            mem0-server/tests/test_audit_flags_triage.py \
+            mem0-server/tests/test_codex_usage.py \
+            mem0-server/tests/test_judge_provenance.py \
+            mem0-server/tests/test_maintenance_capture.py \
+            mem0-server/tests/test_memory_index_refresh.py \
+            mem0-server/tests/test_stack_restore.py \
+            mem0-server/tests/test_stale_paths_audit.py \
             mem0-server/tests/test_write_path.py \
             mem0-server/tests/test_write_path_middleware.py \
             claude-config/tests \

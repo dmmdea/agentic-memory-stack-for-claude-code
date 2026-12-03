@@ -229,7 +229,11 @@ func FactFiles(dir string) ([]FactFile, error) {
 			continue
 		}
 		name := e.Name()
-		if name == IndexName || !strings.HasSuffix(name, ".md") {
+		if foldCase() {
+			if strings.EqualFold(name, IndexName) || !strings.EqualFold(filepath.Ext(name), ".md") {
+				continue
+			}
+		} else if name == IndexName || !strings.HasSuffix(name, ".md") {
 			continue
 		}
 		info, err := e.Info()

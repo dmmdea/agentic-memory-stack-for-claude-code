@@ -1,4 +1,4 @@
-# mem0-hook-daemon.ps1 — v0.20 A.5: resident UserPromptSubmit accelerator.
+﻿# mem0-hook-daemon.ps1 — v0.20 A.5: resident UserPromptSubmit accelerator.
 #
 # WHY: the inline hook pays per-spawn costs it can never amortize — .NET HTTP
 # first-request init (~180ms) on every prompt. This daemon stays resident,
@@ -413,7 +413,7 @@ function Invoke-DaemonRequest {
             initiative            = $Req.initiative
             tier                  = $reqTier
             transcript_path       = $Req.transcript_path
-            hook_contract_version = $Req.hook_contract_version
+            hook_contract_version = $(if (-not [string]::IsNullOrWhiteSpace([string]$Req.hook_contract_version)) { [string]$Req.hook_contract_version } else { $script:HookContractVersion })
             cold_wait_ms          = $script:BundleColdWaitMs   # 1.42.0: let the server wait for a cold embedder
         }
         # P1-6: a 503 cold-embedder is named, waited on (min(Retry-After, 3) s) and
@@ -556,7 +556,8 @@ if ($DefineOnly) { return }
 # ---------------------------------------------------------------------------
 
 $createdNew = $false
-$script:DaemonMutex = [System.Threading.Mutex]::new($true, 'mem0-hook-daemon-singleton', [ref]$createdNew)
+$mutexKey = 'mem0-hook-daemon-singleton-' + ($PipeName -replace '[^A-Za-z0-9._-]', '_')
+$script:DaemonMutex = [System.Threading.Mutex]::new($true, $mutexKey, [ref]$createdNew)
 if (-not $createdNew) { exit 0 }   # another instance owns the pipe
 
 # JSON via JavaScriptSerializer (PS5.1 / .NET Framework) — shared with lib

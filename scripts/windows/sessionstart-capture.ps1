@@ -45,7 +45,7 @@ try {
     $authFile = Join-Path $HomeDirPath (Join-Path '.mem0' 'authority-url')
     if (Test-Path -LiteralPath $authFile) {
         foreach ($line in @(Get-Content -LiteralPath $authFile -ErrorAction SilentlyContinue)) {
-            if ($line -and $line.Trim()) { $prewarmUrl = $line.Trim(); break }
+            if ($line -and $line.Trim() -and -not $line.Trim().StartsWith('#')) { $prewarmUrl = $line.Trim(); break }
         }
     }
 } catch { $prewarmUrl = '' }

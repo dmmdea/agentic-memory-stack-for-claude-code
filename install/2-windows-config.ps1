@@ -162,12 +162,20 @@ function Install-AmsWikiRefreshDriver {
 }
 
 function Backup-File {
-    param([string]$Path)
+    param([string]$Path, [int]$Keep = 3)
     if (Test-Path -LiteralPath $Path) {
         $ts = Get-Date -Format 'yyyyMMddHHmmss'
         $bak = "$Path.bak-$ts-pre-ams-install"
         Copy-Item -LiteralPath $Path -Destination $bak
         Write-Host "    backed up to $bak"
+        try {
+            $dir = Split-Path -Parent $Path
+            $leaf = Split-Path -Leaf $Path
+            $old = @(Get-ChildItem -LiteralPath $dir -Filter "$leaf.bak-*-pre-ams-install" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+            if ($old.Count -gt $Keep) {
+                $old | Select-Object -Skip $Keep | Remove-Item -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
     }
 }
 
@@ -578,6 +586,14 @@ $eHubHost   = $HubHost.Replace("'", "''")
 $eAmsTag    = ([string]$amsInstall.Version).Replace("'", "''")
 $eAmsSha    = [string]$amsInstall.Sha256
 $eAmsSource = [string]$amsInstall.Source
+# 1.43.0: preserve PromotionGateMode across reinstalls instead of silently reverting 'enforce' -> 'shadow'.
+$promotionGateMode = 'shadow'
+if (Test-Path $receiptPath) {
+    try {
+        $prevMode = [string](Import-PowerShellDataFile $receiptPath).PromotionGateMode
+        if ($prevMode -in @('off', 'shadow', 'enforce')) { $promotionGateMode = $prevMode }
+    } catch {}
+}
 $receipt = @"
 @{
     WslUser     = '$eWslUser'
@@ -607,7 +623,7 @@ $receipt = @"
     # 4C autonomous-canonical-promotion gate (E/T4): off | shadow | enforce.
     # Ships 'shadow' (compute + log, never blocks). Flip to 'enforce' only after the
     # contradiction judge is calibrated (eval/promotion-gate/CALIBRATION.md). Reversible.
-    PromotionGateMode = 'shadow'
+    PromotionGateMode = '$promotionGateMode'
 }
 "@
 Write-StackFile $receiptPath $receipt
@@ -1320,8 +1336,8 @@ foreach ($evt in $hookEntries.Keys) {
             if (-not $isOurs) { $preserved += $e }
         }
         $merged = @($preserved + $newBlocks)
-        $hooks.PSObject.Properties.Remove($evt)
-        $hooks | Add-Member -NotePropertyName $evt -NotePropertyValue $merged -Force
+        # 1.43.0: update property value in place instead of Remove+Add-Member so key order is preserved.
+        $hooks.$evt = $merged
         if ($preserved.Count -gt 0) {
             Write-Host "    hook: $evt  (merged with $($preserved.Count) preserved entry/entries)"
         } else {
@@ -1346,8 +1362,15 @@ if (-not $settings.PSObject.Properties['env']) {
     $settings.env | Add-Member -NotePropertyName 'ENABLE_TOOL_SEARCH' -NotePropertyValue 'true' -Force
 }
 
-$settings | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
-Write-Host "    settings.json updated"
+# 1.43.0: write UTF-8 (no BOM) with LF line endings and skip rewriting when unchanged.
+$settingsOut = (($settings | ConvertTo-Json -Depth 10) -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+$settingsPrev = if (Test-Path -LiteralPath $settingsPath) { [System.IO.File]::ReadAllText($settingsPath) } else { '' }
+if ($settingsOut -ne $settingsPrev) {
+    [System.IO.File]::WriteAllText($settingsPath, $settingsOut, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "    settings.json updated"
+} else {
+    Write-Host "    settings.json unchanged"
+}
 
 # ----------------------------------------------------------------------
 # 3. Patch ~/.claude.json with MCP server registrations

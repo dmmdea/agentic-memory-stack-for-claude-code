@@ -40,10 +40,10 @@ _SECRET_PATTERNS = tuple(
         (r"(?i)(Authorization[ \t]*:[ \t]*Basic[ \t]+)[^\s\"']+", r"\1[REDACTED]"),
         (r"(?i)((?<![A-Za-z0-9])[A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)"
          r"[ \t]*[:=][ \t]*)"
-         r"(?:[\"'](?:\\.|[^\\\r\n]){4,200}[\"']|[\"'](?:\\.|[^\"'\\\r\n]){4,200}"
+         r"(?:\"(?:\\.|[^\"\\\r\n]){4,200}\"|'(?:\\.|[^'\\\r\n]){4,200}'|[\"'](?:\\.|[^\"'\\\r\n]){4,200}"
          r"|(?=[^\s\"'\r\n]{4})(?:[^\s\"'\r\n]{16,200}|[^\s\"'\r\n]{0,200}[0-9][^\s\"'\r\n]{0,200}))",
          r"\1[REDACTED]"),
-        (r"(?i)([\"'][A-Za-z0-9]*[_-]?(?:api[_-]?key|token|password|passwd|secret)[\"']"
+        (r"(?i)([\"'][A-Za-z0-9_-]{0,64}(?:api[_-]?key|token|password|passwd|secret)[\"']"
          r"[ \t]*:[ \t]*[\"'])([^\"'\r\n]{0,200}[0-9][^\"'\r\n]{0,200})([\"'])",
          r"\1[REDACTED]\3"),
         (r"(?im)^([ \t]*(?:[-*+][ \t]+)?(?:value|key|api[_-]?key|token|password|passwd|secret)"
@@ -133,6 +133,8 @@ def extract_turns_text(jsonl_text: str, max_turns: int = DEFAULT_MAX_TURNS) -> s
                 b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
             )
         text = (text or "").strip()
+        if role == "user" and text.startswith("<task-notification>"):
+            continue
         if text:
             turns.append(f"[{role}] {text}")
     if not turns:
@@ -177,7 +179,7 @@ def main() -> int:
         if not os.path.isdir(mem0):
             return 0
         marker = {"query": query, "session_id": str(evt.get("session_id") or ""), "ts": int(time.time())}
-        tmp = os.path.join(mem0, MARKER_NAME + ".tmp")
+        tmp = os.path.join(mem0, f"{MARKER_NAME}.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(marker, fh)
         os.replace(tmp, os.path.join(mem0, MARKER_NAME))  # atomic publish

@@ -474,7 +474,8 @@ func Apply(ctx context.Context, opt Options) (Result, error) {
 						opt.logf("%s: migration %s: update of %s did not verify; line kept", opt.Workspace, d.Slug, id)
 						continue
 					}
-					keep = removeRecord(keep, rec)
+					keep = removeSlug(keep, d.Slug)
+					delete(byslug, d.Slug)
 					pendingDeletes = append(pendingDeletes, pendingDelete{
 						Slug: d.Slug, ID: id, Raw: recordLine(rec), Updated: true,
 					})
@@ -506,7 +507,8 @@ func Apply(ctx context.Context, opt Options) (Result, error) {
 			}
 			rec0, getErr := opt.Mem0.Get(ctx, w.ID)
 			if getErr == nil && Landed(rec0, text) {
-				keep = removeRecord(keep, rec)
+				keep = removeSlug(keep, d.Slug)
+				delete(byslug, d.Slug)
 				pendingDeletes = append(pendingDeletes, pendingDelete{
 					Slug: d.Slug, ID: w.ID, Raw: recordLine(rec), Deduplicated: w.Deduplicated,
 				})
@@ -626,7 +628,13 @@ func Apply(ctx context.Context, opt Options) (Result, error) {
 	post, verr := Load(opt.Dir, opt.Workspace)
 	var ghosts, orphans, lost []string
 	if verr == nil {
-		ghosts = index.EntryGhosts(post.Index.Records, post.OnDisk)
+		remainingOnDisk := make(map[string]bool, len(post.OnDisk))
+		for f := range post.OnDisk {
+			if !migratedSlugs[f] {
+				remainingOnDisk[f] = true
+			}
+		}
+		ghosts = index.EntryGhosts(post.Index.Records, remainingOnDisk)
 		linked := index.LinkedSlugs(post.Index.Records)
 		for _, f := range post.FileNames() {
 			if !linked[f] && !migratedSlugs[f] {
@@ -756,7 +764,7 @@ const floorKey = "ams_line_floor"
 // over-migrating.
 func lineFloorPlan(opt Options, st *State, decisions []Decision, keep []*index.Record, byslug map[string]*index.Record) []Decision {
 	lines := index.Parse(opt.render(keep, "\n")).LineCount()
-	if lines <= store.TriggerLines {
+	if lines < store.TriggerLines {
 		return nil
 	}
 	debt := lines - store.TargetLines
@@ -781,10 +789,12 @@ func lineFloorPlan(opt Options, st *State, decisions []Decision, keep []*index.R
 		mod  time.Time
 	}
 	var pool []aged
+	seen := map[string]bool{}
 	for _, r := range st.Index.Entries() {
-		if decided[r.Slug] {
+		if seen[r.Slug] || decided[r.Slug] {
 			continue
 		}
+		seen[r.Slug] = true
 		if _, live := byslug[r.Slug]; !live {
 			continue
 		}
@@ -901,6 +911,17 @@ func removeRecord(records []*index.Record, target *index.Record) []*index.Record
 	out := make([]*index.Record, 0, len(records))
 	for _, r := range records {
 		if r == target {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func removeSlug(records []*index.Record, slug string) []*index.Record {
+	out := make([]*index.Record, 0, len(records))
+	for _, r := range records {
+		if r.Slug == slug {
 			continue
 		}
 		out = append(out, r)

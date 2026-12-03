@@ -352,40 +352,37 @@ def autopromote_decision(codex_json, codex_failed: bool = False, evidence_memori
                 preview = preview[:200]
             logs.append(f"autopromote: bad Codex JSON (promoting nothing): {preview}")
 
-    # ── Structural filter: reject task/imperative nominees ────────────────────
+    # ── Structural filter, existence check, and canonical dedup BEFORE cap-at-3 ──
+    # 1.43.0: hallucinated IDs and duplicates of existing canonicals must not consume
+    # the 3-per-night cap slots and starve valid non-duplicate nominees #4+.
     structural_rejects: list = []
-    after_structural: list = []
-    for nom in nominees:
-        candidate_text = _evidence_text(_find_evidence(evidence_memories, nom["memory_id"]))
-        if candidate_text.strip() and is_imperative_or_task(candidate_text):
-            logs.append(f"autopromote: structural-reject id={nom['memory_id']} (task/imperative pattern)")
-            structural_rejects.append(nom)
-        else:
-            after_structural.append(nom)
-    nominees = after_structural
-
-    # ── Sort by confidence descending; cap at 3 ───────────────────────────────
-    nominees = sorted(nominees, key=_confidence, reverse=True)
-    over_cap: list = []
-    if len(nominees) > 3:
-        over_cap = nominees[3:]
-        nominees = nominees[:3]
-        for oc in over_cap:
-            logs.append(f"autopromote: deferred (cap): id={oc['memory_id']} confidence={oc.get('confidence')} reason={oc['reason']}")
-
-    # ── Dedup against existing canonical ─────────────────────────────────────
-    surviving: list = []
     deduped: list = []
+    eligible: list = []
     for nom in nominees:
         candidate_text = _evidence_text(_find_evidence(evidence_memories, nom["memory_id"]))
         if not candidate_text.strip():
             logs.append(f"autopromote: skipping id={nom['memory_id']} (not found in evidence window)")
             continue
+        if is_imperative_or_task(candidate_text):
+            logs.append(f"autopromote: structural-reject id={nom['memory_id']} (task/imperative pattern)")
+            structural_rejects.append(nom)
+            continue
         if is_canonical_duplicate(candidate_text, canonical_norm):
             logs.append(f"autopromote: deferred (dup): id={nom['memory_id']} text={candidate_text[:80]}")
             deduped.append(nom)
-        else:
-            surviving.append(nom)
+            continue
+        eligible.append(nom)
+
+    # ── Sort by confidence descending; cap at 3 ───────────────────────────────
+    eligible = sorted(eligible, key=_confidence, reverse=True)
+    over_cap: list = []
+    if len(eligible) > 3:
+        over_cap = eligible[3:]
+        surviving = eligible[:3]
+        for oc in over_cap:
+            logs.append(f"autopromote: deferred (cap): id={oc['memory_id']} confidence={oc.get('confidence')} reason={oc['reason']}")
+    else:
+        surviving = eligible
 
     # ── DryRun annotation for each surviving nominee ──────────────────────────
     if dry_run:
