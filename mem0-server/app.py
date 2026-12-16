@@ -1254,6 +1254,18 @@ def _qdrant_base() -> str:
     return f"http://{'127.0.0.1' if host == 'localhost' else host}:{vs.get('port') or 6333}"
 
 
+def _health_embed_timeout_s(default: float) -> float:
+    """Bounded embedder probe timeout for /health/embedder and /health/deep.
+    CPU replicas cold-loading a 300M+ GGUF can take >10s; allow override via env."""
+    raw = (os.environ.get("MEM0_HEALTH_EMBED_TIMEOUT_S") or "").strip()
+    if raw:
+        try:
+            return max(5.0, min(120.0, float(raw)))
+        except ValueError:
+            pass
+    return default
+
+
 @app.get("/health/embedder")
 def health_embedder(warm: Optional[str] = Query(None)) -> dict:
     """Spec §4 (P1-6 PC half): the SessionStart pre-warm target. The embedder unloads after
@@ -1289,7 +1301,7 @@ def health_embedder(warm: Optional[str] = Query(None)) -> dict:
     t0 = _time.perf_counter()
     r = _httpx.post(f"{_embed_base()}/embeddings",
                     json={"model": _embed_model(), "input": "warm"},
-                    timeout=10.0)
+                    timeout=_health_embed_timeout_s(20.0))
     if r.status_code == 429:
         # The seat is busy loading (several sessions warming in the same second): the same retryable
         # outage as a refused connection, not a server error. Any other 4xx still raises below.
@@ -1341,7 +1353,7 @@ def health_deep() -> dict:
     try:
         r = _httpx.post(f"{_embed_base()}/embeddings",
                        json={"model": _embed_model(), "input": EMBED_PROFILE.doc_prefix + "health"},
-                       timeout=10.0)
+                       timeout=_health_embed_timeout_s(45.0))
         r.raise_for_status()
         dim = len(r.json().get("data", [{}])[0].get("embedding", []))
         out["checks"]["embedder"] = {"ok": dim == EMBED_PROFILE.dims, "dim": dim, "model": _embed_model()}
@@ -4181,7 +4193,7 @@ def create_episode(b: EpisodeIn, background_tasks: BackgroundTasks, x_api_key: O
                 if b.linked_memory_ids:
                     existing_links = {
                         r[0] for r in conn.execute(
-                            "SELECT target_id FROM episode_links WHERE episode_id = ? AND relation = 'produced_evidence'",
+                            "SELECT target_id FROM episode_links WHERE episode_id = ? AND link_type = 'produced_evidence' AND target_kind = 'mem0'",
                             (episode_id,),
                         ).fetchall()
                     }

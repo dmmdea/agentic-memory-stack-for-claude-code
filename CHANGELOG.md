@@ -4,6 +4,41 @@ This repo is the PRIMARY source for the agentic-memory-stack product; this file 
 product's version authority as of v1.17.0 (the earlier private-side history is summarized
 in the first entries below — full pre-inversion history lives in the maintainer archive).
 
+## 1.44.0 — episodic link fix, travel-mode failover hardening, and ams-store sync speedup (2026-12-15)
+
+### Fixed
+
+- **Episode evidence linking (`mem0-server/app.py`):** fixed `create_episode` deduplicating `linked_memory_ids`
+  against the nonexistent `relation` column on `episode_links` (schema column is `link_type` with
+  `target_kind = 'mem0'`), which returned HTTP 500 whenever an L1a extraction posted linked memories.
+- **CPU replica `/health/deep` embedder timeout (`mem0-server/app.py`):** raised the embedder health probe
+  timeouts from a hardcoded `10 s` to `45 s` (`/health/deep`) and `20 s` (`/health/embedder`), configurable
+  via `MEM0_HEALTH_EMBED_TIMEOUT_S` (clamped `5–120 s`), preventing false restore failures during cold GGUF
+  loads on CPU-only replicas.
+- **Windows hook travel-mode failover (`scripts/windows/user-prompt-lib.ps1`):** added a fast TCP connect
+  pre-check for cold non-loopback authority POSTs (`1500 ms` online, `350 ms` when `offline-mode.json` reports
+  `mode=offline`; skipped when a warm `ServicePoint` connection is already open). Silent Tailscale SYN drops
+  no longer burn the full `7000 ms` request timeout and starve `Invoke-BundleReplicaFailover` of budget.
+- **Windows travel & restore scripts (`scripts/travel/`):**
+  - `offline-watcher.ps1`: resolved WSL distro from `mem0-stack.config.psd1` before falling back to
+    `wsl.exe -l -q`; added `--cd ~` to WSL calls; removed the unused `$RepoWsl` gate around `replay-ops.py`;
+    fixed bash single-quote escaping (`'\''`) when appending to `~/.mem0/outbox-drain.log`.
+  - `restore-replica.ps1`: added `--cd ~` to WSL calls; deleted any stale Qdrant collection before snapshot
+    upload; replaced `sleep 4` + single curl with a bounded `/health` poll (90 s); failed loudly when
+    `/health/deep` reports `ok=false`; stopped local `mem0.service`/`qdrant.service` on restore failure.
+  - `travel-mode.ps1`: added `--cd ~` to WSL helper calls.
+
+### Performance
+
+- **HEAD-cached `Migrated:` trailer index (`ams-store/internal/judge/migrated.go`, `cli/{seams,sync,harvest}.go`):**
+  replaced O(N) per-file `git log --grep="Migrated: <slug> "` subprocesses during `derive`, `harvest`, and
+  `sync` with a single repo-wide `git log` pass per HEAD commit SHA (validated via direct ref read with zero
+  subprocesses and shared across all workspaces in a pass), cutting multi-workspace syncs from minutes to
+  sub-second on Windows and Linux.
+- **MCP shim keep-alive pooling & drain fallback (`scripts/wsl/mem0-mcp-shim.py`):** reused a persistent
+  `httpx.Client` for production calls (while preserving `httpx.request` monkeypatching in tests) and added a
+  fallback to `~/apps/mem0-scripts/replay-ops.py` in `_drain_outbox_async`.
+
 ## 1.43.0 — full-stack security, correctness, reliability, and documentation hardening (2026-12-02)
 
 Comprehensive codebase audit across the FastAPI server, Windows hooks and installers, WSL maintenance

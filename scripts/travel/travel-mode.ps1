@@ -1,4 +1,4 @@
-#Requires -PSEdition Core
+﻿#Requires -PSEdition Core
 <#
 .SYNOPSIS
   Travel mode — offline memory on the laptop, with write-outbox re-sync to the your-machine authority.
@@ -395,13 +395,13 @@ function Get-BoxEmbedProfile {
     # On stdin, as restore-replica.ps1 sends its probe: no quoting through wsl.exe's command line.
     $py = "import os, sys`nsys.path.insert(0, os.path.expanduser('~/apps/mem0-server'))`nimport embedder_profile as ep`nprint(ep.active().name + ' ' + ep.LEGACY_PROFILE)`n"
     try {
-        $out = "$($py | wsl.exe -d $Distro -e python3 - 2>$null | Select-Object -First 1)".Trim()
+        $out = "$($py | wsl.exe -d $Distro --cd ~ -e python3 - 2>$null | Select-Object -First 1)".Trim()
         if ($out -match '^([a-z0-9][a-z0-9-]*) ([a-z0-9][a-z0-9-]*)$') { return @($Matches[1], $Matches[2]) }
     } catch {}
     return @('', '')
 }
 
-function Wsl([string]$cmd) { wsl.exe -d $Distro -e bash -lc $cmd }
+function Wsl([string]$cmd) { wsl.exe -d $Distro --cd ~ -e bash -lc $cmd }
 
 function Test-Endpoint([string]$url) {
     try { $r = Invoke-RestMethod "$url/health" -TimeoutSec 5; return [bool]$r.ok } catch { return $false }

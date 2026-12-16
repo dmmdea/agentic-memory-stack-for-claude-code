@@ -1,4 +1,4 @@
-#Requires -PSEdition Core
+﻿#Requires -PSEdition Core
 param(
     [switch]$DefineOnly,     # -DefineOnly: dot-source for tests without running the tick
     [string]$Authority = ''  # explicit authority override; resolution below ignores loopback env
@@ -75,7 +75,7 @@ function Resolve-WatcherAuthority {
     if ($Distro) {
         try {
             $env:WSL_UTF8 = '1'
-            $w = Get-FirstUrlLine (wsl.exe -d $Distro -e bash -lc 'cat ~/.mem0/authority-url 2>/dev/null' 2>$null)
+            $w = Get-FirstUrlLine (wsl.exe -d $Distro --cd ~ -e bash -lc 'cat ~/.mem0/authority-url 2>/dev/null' 2>$null)
             if (& $usable $w) { return $w }
         } catch {}
     }
@@ -185,11 +185,19 @@ $ErrorActionPreference = 'Continue'
 # The true authority is never a loopback/unspecified host on the machine this watcher runs
 # on (it is a companion to travel-mode.ps1, which refuses on/off on the authority itself).
 $Distro    = if ($env:MEM0_WSL_DISTRO) { $env:MEM0_WSL_DISTRO } else {
-    # wsl.exe emits UTF-16LE by default -> NUL-interleaved capture; WSL_UTF8=1 fixes the
-    # encoding at the source, NUL-strip is belt-and-braces for older wsl.exe builds.
-    # A busy or absent wsl.exe leaves the name empty (the WSL read below is then skipped).
-    $env:WSL_UTF8 = '1'
-    try { "$(((wsl.exe -l -q 2>$null) -replace "`0", '' | Where-Object { "$_".Trim() } | Select-Object -First 1))".Trim() } catch { '' } }
+    $rcptDistro = ''
+    try {
+        $rcpt = Join-Path $env:USERPROFILE '.claude\scripts\mem0-stack.config.psd1'
+        if (Test-Path -LiteralPath $rcpt) { $rcptDistro = [string](Import-PowerShellDataFile $rcpt).Distro }
+    } catch { $rcptDistro = '' }
+    if ($rcptDistro) { $rcptDistro } else {
+        # wsl.exe emits UTF-16LE by default -> NUL-interleaved capture; WSL_UTF8=1 fixes the
+        # encoding at the source, NUL-strip is belt-and-braces for older wsl.exe builds.
+        # A busy or absent wsl.exe leaves the name empty (the WSL read below is then skipped).
+        $env:WSL_UTF8 = '1'
+        try { "$(((wsl.exe -l -q 2>$null) -replace "`0", '' | Where-Object { "$_".Trim() } | Select-Object -First 1))".Trim() } catch { '' }
+    }
+}
 if ($Authority -and (Test-IsPlaceholderUrl $Authority)) { $Authority = '' }
 if (-not $Authority) { $Authority = Resolve-WatcherAuthority -Distro $Distro }
 if (-not $Authority) {
@@ -202,7 +210,7 @@ if (-not $Authority) {
     exit 3
 }
 $StateFile = Join-Path $env:USERPROFILE '.claude\state\offline-mode.json'
-function Wsl([string]$c) { wsl.exe -d $Distro -e bash -lc $c }
+function Wsl([string]$c) { wsl.exe -d $Distro --cd ~ -e bash -lc $c }
 
 # 1. probe your-machine over Tailscale (short timeout)
 $reachable = $false
@@ -256,31 +264,21 @@ if ($next.transition -eq 'go_offline') {
     }
 }
 elseif ($next.transition -eq 'go_online') {
-    # Repo root derived from this script's location (scripts/travel/ -> two levels up),
-    # converted to a WSL path via wslpath — works on any machine, no hardcoded checkout path.
-    $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
-    $RepoWsl  = "$(Wsl "wslpath '$($repoRoot -replace '\\','/')'")".Trim()
-    if ($RepoWsl) {
-        # AMS-48 (2026-08-08): the drain's output used to go to Out-Null, so a
-        # replay that abandoned writes to mutation-conflicts.jsonl left NO trace
-        # anywhere — the one moment the outbox's whole purpose is on the line
-        # was the one moment nothing was recorded. Tee the stats (with a ts) to
-        # ~/.mem0/outbox-drain.log, which job_liveness already ages.
-        # Also run the DEPLOYED replay-ops (~/apps/mem0-scripts), not the
-        # checkout copy: a watcher firing against a stale/absent worktree was
-        # the same checkout-as-deployment class as the dedup task (AMS-31/50).
-        $drainOut = Wsl "MEM0_URL='$Authority' ~/apps/mem0-server/.venv/bin/python ~/apps/mem0-scripts/replay-ops.py 2>&1"
-        $drainTs  = (Get-Date).ToUniversalTime().ToString('o')
-        $drainLine = ('{{"ts":"{0}","event":"outbox-drain","result":{1}}}' -f `
-            $drainTs, (($drainOut | Out-String).Trim() | ForEach-Object { if ($_ -match '^\s*\{') { $_ } else { ($_ | ConvertTo-Json -Compress) } }))
-        Wsl "printf '%s\n' '$($drainLine -replace "'", "''")' >> ~/.mem0/outbox-drain.log" | Out-Null
-        Write-Host "offline-watcher: outbox drain -> $drainOut"
-        Write-WatcherLog "go_online: $Authority back; outbox drain -> $((($drainOut | Out-String).Trim() -replace '\s+', ' '))"
-    } else {
-        # transient WSL failure: skip replay rather than run a garbage path — the outbox
-        # persists on disk, so the drain happens on the next offline->online cycle
-        Write-Host "offline-watcher: could not resolve repo root to a WSL path; skipping replay this cycle"
-    }
+    # AMS-48 (2026-08-08): the drain's output used to go to Out-Null, so a
+    # replay that abandoned writes to mutation-conflicts.jsonl left NO trace
+    # anywhere — the one moment the outbox's whole purpose is on the line
+    # was the one moment nothing was recorded. Tee the stats (with a ts) to
+    # ~/.mem0/outbox-drain.log, which job_liveness already ages.
+    # Run the DEPLOYED replay-ops (~/apps/mem0-scripts), not the checkout copy.
+    $bAuth = $Authority.Replace("'", "'\''")
+    $drainOut = Wsl "MEM0_URL='$bAuth' ~/apps/mem0-server/.venv/bin/python ~/apps/mem0-scripts/replay-ops.py 2>&1"
+    $drainTs  = (Get-Date).ToUniversalTime().ToString('o')
+    $drainLine = ('{{"ts":"{0}","event":"outbox-drain","result":{1}}}' -f `
+        $drainTs, (($drainOut | Out-String).Trim() | ForEach-Object { if ($_ -match '^\s*\{') { $_ } else { ($_ | ConvertTo-Json -Compress) } }))
+    $bDrainLine = $drainLine.Replace("'", "'\''")
+    Wsl "printf '%s\n' '$bDrainLine' >> ~/.mem0/outbox-drain.log" | Out-Null
+    Write-Host "offline-watcher: outbox drain -> $drainOut"
+    Write-WatcherLog "go_online: $Authority back; outbox drain -> $((($drainOut | Out-String).Trim() -replace '\s+', ' '))"
     Wsl "systemctl --user stop mem0.service qdrant.service 2>/dev/null; true" | Out-Null
     # the redesigned shim no longer reads travel.json; clear the flag travel-mode.ps1 on
     # wrote so 'travel-mode.ps1 status' doesn't report travel mode forever (mirrors 'off')

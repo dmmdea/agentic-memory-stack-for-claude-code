@@ -328,3 +328,32 @@ def test_app_builds_one_module_level_gate_with_the_helpers_it_uses():
     imp = src[src.index("from episode_embeddings import ("):]
     imp = imp[:imp.index(")\n")]
     assert "DeferredEmbedGate" in imp and "run_deferred_embed" in imp
+
+
+def test_create_episode_linked_memory_dedup_query_matches_episodic_schema():
+    """Regression: create_episode queried `relation = 'produced_evidence'` against episode_links,
+    whose column is `link_type` (and `target_kind = 'mem0'`), causing HTTP 500 on every POST
+    /v1/episodes carrying linked_memory_ids. Execute the literal query from app.py against a real
+    episodic schema."""
+    import re
+    import sqlite3
+    import episodic
+
+    body = _create_episode_source()
+    m = re.search(r'"(SELECT target_id FROM episode_links [^"]+)"', body)
+    assert m, "create_episode must deduplicate linked_memory_ids against episode_links"
+    sql = m.group(1)
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    episodic.init_schema(conn)
+    episodic.create_session(conn, "s-link-dedup", started_at="2026-12-01T00:00:00Z")
+    ep_id = episodic.add_episode(
+        conn, "s-link-dedup", "2026-12-01T00:00:00Z", "2026-12-01T00:10:00Z",
+        goal_text="test link dedup", summary_text="verified link_type column",
+    )
+    episodic.add_link(conn, ep_id, "produced_evidence", "mem-1", "mem0")
+    episodic.add_link(conn, ep_id, "advanced_goal", "42", "goal")
+    rows = {r[0] for r in conn.execute(sql, (ep_id,)).fetchall()}
+    assert rows == {"mem-1"}, f"unexpected rows from {sql!r}: {rows}"
+    conn.close()
