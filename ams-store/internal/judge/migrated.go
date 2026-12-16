@@ -3,9 +3,11 @@ package judge
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dmmdea/agentic-memory-stack-for-claude-code/ams-store/internal/gitx"
@@ -157,18 +159,180 @@ func migratedFor(ctx context.Context, repo HistoryRepo, workspace, slug string) 
 // HistoryMigrated is the concrete lookup derive's harvest step takes: it satisfies a
 // one-method MigratedLookup interface (MigratedFor(slug) (string, bool)) so derive never
 // imports git, and so a test can substitute a map.
+//
+// Construct with NewHistoryMigrated to batch all Migrated: trailer lookups across the
+// history repo into a single `git log` pass per HEAD (auto-invalidated when HEAD moves),
+// avoiding O(N) git subprocesses on every derive/sync/harvest pass. A bare literal
+// `HistoryMigrated{Repo: repo}` still works uncached.
 type HistoryMigrated struct {
-	Repo HistoryRepo
+	Repo  HistoryRepo
+	cache *migratedIndexCache
+}
+
+type migratedIndexCache struct {
+	mu          sync.Mutex
+	loaded      bool
+	headSHA     string
+	global      map[string]string
+	byWorkspace map[string]map[string]string
+}
+
+// NewHistoryMigrated returns a HistoryMigrated backed by an in-memory HEAD-keyed trailer
+// index so repeated lookups across stores and slugs share one `git log` pass.
+func NewHistoryMigrated(repo HistoryRepo) HistoryMigrated {
+	return HistoryMigrated{Repo: repo, cache: &migratedIndexCache{}}
 }
 
 // MigratedFor implements the lookup.
 func (h HistoryMigrated) MigratedFor(slug string) (string, bool) {
+	if h.cache != nil {
+		if id, ok, handled := h.cachedLookup("", slug); handled {
+			return id, ok
+		}
+	}
 	return MigratedFor(h.Repo, slug)
 }
 
 // MigratedForWorkspace scopes the lookup to one workspace.
 func (h HistoryMigrated) MigratedForWorkspace(workspace, slug string) (string, bool) {
+	if h.cache != nil {
+		if id, ok, handled := h.cachedLookup(workspace, slug); handled {
+			return id, ok
+		}
+	}
 	return MigratedForWorkspace(h.Repo, workspace, slug)
+}
+
+// resolveHeadSHA resolves the repository's current HEAD commit SHA without spawning git.
+// Returns ("unborn", true) when HEAD points to a ref with no commits yet, and ("", false)
+// when the git dir is missing or uses a ref storage layout we cannot read directly.
+func resolveHeadSHA(gitDir string) (string, bool) {
+	if gitDir == "" {
+		return "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", false
+	}
+	line := strings.TrimSpace(string(raw))
+	if line == "" {
+		return "", false
+	}
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if !strings.HasPrefix(ref, "refs/") || strings.Contains(ref, "..") {
+			return "", false
+		}
+		if b, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(ref))); err == nil {
+			if sha := strings.TrimSpace(string(b)); sha != "" {
+				return sha, true
+			}
+		}
+		if packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
+			for _, pl := range strings.Split(string(packed), "\n") {
+				pl = strings.TrimSpace(pl)
+				if pl == "" || strings.HasPrefix(pl, "#") || strings.HasPrefix(pl, "^") {
+					continue
+				}
+				fields := strings.Fields(pl)
+				if len(fields) >= 2 && fields[1] == ref {
+					return fields[0], true
+				}
+			}
+		}
+		// Valid HEAD pointing at a branch ref with no commits yet.
+		return "unborn", true
+	}
+	if len(line) >= 40 {
+		return line, true
+	}
+	return "", false
+}
+
+func workspaceFromMemoryPath(rel string) string {
+	p := strings.TrimSpace(rel)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		p = p[1 : len(p)-1]
+	}
+	parts := strings.Split(filepath.ToSlash(p), "/")
+	if len(parts) >= 3 && parts[1] == "memory" && parts[0] != "" {
+		return parts[0]
+	}
+	return ""
+}
+
+func (h HistoryMigrated) cachedLookup(workspace, slug string) (string, bool, bool) {
+	if !h.Repo.Valid() || !reSlug.MatchString(slug) {
+		return "", false, true
+	}
+	headSHA, ok := resolveHeadSHA(h.Repo.GitDir)
+	if !ok {
+		return "", false, false
+	}
+	c := h.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.loaded || c.headSHA != headSHA {
+		global := make(map[string]string)
+		byWS := make(map[string]map[string]string)
+		if headSHA != "unborn" {
+			opt := gitx.Options{GitDir: h.Repo.GitDir, WorkTree: h.Repo.WorkTree, Timeout: 30 * time.Second}
+			res, err := gitx.Run(context.Background(), opt,
+				"-c", "core.quotepath=false",
+				"log", "--no-color", "-m", "--format=%x1e%B%x1f", "--name-only",
+				"--fixed-strings", "--grep="+TrailerKey+": ",
+			)
+			if err != nil {
+				// Fail closed without caching a transient git failure.
+				return "", false, true
+			}
+			for _, rec := range strings.Split(res.Stdout, "\x1e") {
+				if rec == "" {
+					continue
+				}
+				body, rest, hasSep := strings.Cut(rec, "\x1f")
+				if !hasSep {
+					continue
+				}
+				matches := reTrailer.FindAllStringSubmatch(body, -1)
+				if len(matches) == 0 {
+					continue
+				}
+				wsSeen := make(map[string]bool)
+				for _, line := range strings.Split(rest, "\n") {
+					if ws := workspaceFromMemoryPath(line); ws != "" {
+						wsSeen[ws] = true
+					}
+				}
+				for _, m := range matches {
+					s, id := m[1], m[2]
+					if _, exists := global[s]; !exists {
+						global[s] = id
+					}
+					for ws := range wsSeen {
+						wsMap := byWS[ws]
+						if wsMap == nil {
+							wsMap = make(map[string]string)
+							byWS[ws] = wsMap
+						}
+						if _, exists := wsMap[s]; !exists {
+							wsMap[s] = id
+						}
+					}
+				}
+			}
+		}
+		c.headSHA = headSHA
+		c.global = global
+		c.byWorkspace = byWS
+		c.loaded = true
+	}
+	if workspace == "" {
+		id, found := c.global[slug]
+		return id, found, true
+	}
+	id, found := c.byWorkspace[workspace][slug]
+	return id, found, true
 }
 
 // DeletedInHistory reports whether a store-relative path was removed by a commit in the

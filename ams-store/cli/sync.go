@@ -86,7 +86,7 @@ func runSync(env Env, args []string) int {
 	// nil Merger turns "the hub has new commits" into a refusal, so both are wired here
 	// and nowhere else.
 	logw := g.logWriter(env)
-	opt.Deriver = deriverAdapter{roots: roots, machineID: g.machineID, log: logw}
+	opt.Deriver = newDeriverAdapter(roots, g.machineID, logw)
 	opt.Merger = mergerAdapter{roots: roots, machineID: g.machineID, log: logw}
 	// The queue drain. A nil Drainer makes a pass with queued changes REFUSE, so this
 	// wiring is not optional decoration: it is the only production caller of

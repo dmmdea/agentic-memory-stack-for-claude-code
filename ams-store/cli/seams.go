@@ -108,9 +108,9 @@ func (m migratedLookup) MigratedID(st store.Store, slug string) (string, bool, e
 }
 
 func newMigratedLookup(roots store.Roots) migratedLookup {
-	return migratedLookup{h: judge.HistoryMigrated{Repo: judge.HistoryRepo{
+	return migratedLookup{h: judge.NewHistoryMigrated(judge.HistoryRepo{
 		GitDir: roots.HistoryGitDir(), WorkTree: roots.ProjectsRoot,
-	}}}
+	})}
 }
 
 // deletedLookup adapts judge.HistoryDeleted to derive.DeletedLookup: the deletion half of
@@ -180,6 +180,16 @@ type deriverAdapter struct {
 	roots     store.Roots
 	machineID string
 	log       io.Writer
+	migrated  derive.MigratedLookup
+}
+
+func newDeriverAdapter(roots store.Roots, machineID string, log io.Writer) deriverAdapter {
+	return deriverAdapter{
+		roots:     roots,
+		machineID: machineID,
+		log:       log,
+		migrated:  newMigratedLookup(roots),
+	}
 }
 
 func (d deriverAdapter) Derive(_ context.Context, opts amsync.DeriveOptions) (amsync.DeriveResult, error) {
@@ -191,6 +201,10 @@ func (d deriverAdapter) Derive(_ context.Context, opts amsync.DeriveOptions) (am
 	if now.IsZero() {
 		now = time.Now()
 	}
+	migrated := d.migrated
+	if migrated == nil {
+		migrated = newMigratedLookup(d.roots)
+	}
 	res, err := derive.Run(derive.Options{
 		Roots:          d.roots,
 		Store:          st,
@@ -201,7 +215,7 @@ func (d deriverAdapter) Derive(_ context.Context, opts amsync.DeriveOptions) (am
 		// No lock here: sync already holds the per-PC lock for the whole pass, and derive
 		// taking it again would make the pass a contender against itself.
 		Commits:   derive.NewHistoryCommitTimes(d.roots),
-		Migrated:  newMigratedLookup(d.roots),
+		Migrated:  migrated,
 		Deleted:   newDeletedLookup(d.roots),
 		Committer: nil, // sync commits the whole pass itself, once, after every store.
 		Log:       d.log,
@@ -261,7 +275,7 @@ func (m mergerAdapter) Merge(ctx context.Context, opts amsync.MergeOptions) (ams
 		Version:   amsync.ClientVersion,
 		Now:       func() time.Time { return now },
 	}
-	deriver := deriverAdapter{roots: m.roots, machineID: m.machineID, log: m.log}
+	deriver := newDeriverAdapter(m.roots, m.machineID, m.log)
 	mo := merge.MaterializeOptions{
 		StateRoot: m.roots.StateRoot,
 		Live: merge.Liveness{
@@ -314,7 +328,7 @@ func (d drainerAdapter) ApplyDeferred(ctx context.Context, opts amsync.DrainOpti
 		Version:   amsync.ClientVersion,
 		Now:       func() time.Time { return now },
 	}
-	deriver := deriverAdapter{roots: d.roots, machineID: d.machineID, log: d.log}
+	deriver := newDeriverAdapter(d.roots, d.machineID, d.log)
 	rep, err := eng.ApplyDeferred(ctx, opts.Workspace, merge.MaterializeOptions{
 		StateRoot: d.roots.StateRoot,
 		Live: merge.Liveness{

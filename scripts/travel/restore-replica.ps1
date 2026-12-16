@@ -1,4 +1,4 @@
-#Requires -PSEdition Core
+﻿#Requires -PSEdition Core
 <#
 .SYNOPSIS
   Restore the newest your-machine snapshot into the laptop's LOCAL mem0 + Qdrant as a read-only replica.
@@ -42,7 +42,7 @@ param(
     [string]$Collection = ''
 )
 $ErrorActionPreference = 'Stop'
-function Wsl([string]$cmd) { wsl.exe -d $Distro -e bash -lc $cmd }
+function Wsl([string]$cmd) { wsl.exe -d $Distro --cd ~ -e bash -lc $cmd }
 
 $epi  = "$BackupDir\episodic-$Stamp.db"
 $hist = "$BackupDir\history-$Stamp.db"
@@ -78,7 +78,7 @@ p = ep.get(ep.LEGACY_PROFILE if sys.argv[1] == "-" else sys.argv[1])
 print(json.dumps({"profile": p.name, "local": ep.active().name, "alias": ep.embed_model(p),
                   "collection": ep.collection("memories", p), "base_url": ep.base_url()}))
 '@
-$epJson = $epScript | wsl.exe -d $Distro -e python3 - $(if ($mProfile) { $mProfile } else { '-' })
+$epJson = $epScript | wsl.exe -d $Distro --cd ~ -e python3 - $(if ($mProfile) { $mProfile } else { '-' })
 if ($LASTEXITCODE -ne 0 -or -not $epJson) {
     throw "embedder_profile.py could not be read in WSL ($Distro) (is the server deployed to ~/apps/mem0-server, and does MEM0_EMBED_PROFILE name a known profile?): $epJson"
 }
@@ -124,6 +124,7 @@ Write-Host "    restoring Qdrant collection '$Collection' via snapshot upload"
 # Bounded wait (2 min) — an `until` loop with no cap hangs travel-mode 'on' forever if qdrant is broken
 Wsl 'for i in $(seq 1 60); do curl -sf -m 3 http://127.0.0.1:6333/healthz >/dev/null && exit 0; sleep 2; done; echo QDRANT_TIMEOUT; exit 1' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "local qdrant did not come up within 2 minutes — check: wsl -d $Distro systemctl --user status qdrant.service" }
+Wsl "curl -sf -m 30 -X DELETE 'http://127.0.0.1:6333/collections/$Collection' >/dev/null 2>&1 || true" | Out-Null
 $out = Wsl "curl -s -m 900 -X POST 'http://127.0.0.1:6333/collections/$Collection/snapshots/upload?priority=snapshot' -H 'Content-Type: multipart/form-data' -F 'snapshot=@$snapW'"
 if ($out -notmatch '"status"\s*:\s*"ok"') { throw "Qdrant snapshot upload failed: $out" }
 
@@ -187,42 +188,50 @@ mkdir -p "$d" && tar -C "$d" --skip-old-files --no-same-owner -xf '__TAR__' && e
 }
 
 Write-Host "    starting mem0"
-Wsl "systemctl --user start mem0.service && sleep 4" | Out-Null
+try {
+    Wsl "systemctl --user start mem0.service" | Out-Null
 
-# --- Verify: the replica must actually answer ---
-$health = Wsl "curl -sf -m 10 http://127.0.0.1:18791/health"
-if ($health -notmatch '"ok"\s*:\s*true') { throw "replica mem0 did not come up healthy: $health" }
-# ...and bound to the profile and collection that were just restored (restore-replica.sh checks the same two
-# fields). A server reports both on /health/deep; one that predates the profile report says neither and is not
-# second-guessed. -s without -f: a degraded /health/deep answers 503 with its JSON, and the binding is still readable.
-$deepRaw = (@(Wsl "curl -s -m 120 http://127.0.0.1:18791/health/deep") -join "`n")
-$deep = $null
-try { $deep = $deepRaw | ConvertFrom-Json -ErrorAction Stop } catch { $deep = $null }
-if ($null -eq $deep) {
-    Write-Warning "replica /health/deep did not answer readable JSON; the profile and collection it is bound to are unverified"
-} else {
-    $boundProfile = ''; $boundCollection = ''
-    if ($deep.embed_profile -and $deep.embed_profile.profile) { $boundProfile = "$($deep.embed_profile.profile)".Trim() }
-    if ($deep.collection) { $boundCollection = "$($deep.collection)".Trim() }
-    if ($boundProfile -and $boundProfile -ne "$($space.profile)") {
-        throw "replica mem0 is bound to embedding profile '$boundProfile', but the restored set is '$($space.profile)' (set $Stamp)"
+    # --- Verify: the replica must actually answer ---
+    $health = Wsl 'for i in $(seq 1 45); do h=$(curl -sf -m 5 http://127.0.0.1:18791/health 2>/dev/null) && printf "%s\n" "$h" && exit 0; sleep 2; done; exit 1'
+    if ($health -notmatch '"ok"\s*:\s*true') { throw "replica mem0 did not come up healthy: $health" }
+    # ...and bound to the profile and collection that were just restored (restore-replica.sh checks the same two
+    # fields). A server reports both on /health/deep; one that predates the profile report says neither and is not
+    # second-guessed. -s without -f: a degraded /health/deep answers 503 with its JSON, and the binding is still readable.
+    $deepRaw = (@(Wsl "curl -s -m 120 http://127.0.0.1:18791/health/deep") -join "`n")
+    $deep = $null
+    try { $deep = $deepRaw | ConvertFrom-Json -ErrorAction Stop } catch { $deep = $null }
+    if ($null -eq $deep) {
+        Write-Warning "replica /health/deep did not answer readable JSON; the profile and collection it is bound to are unverified"
+    } else {
+        $boundProfile = ''; $boundCollection = ''
+        if ($deep.embed_profile -and $deep.embed_profile.profile) { $boundProfile = "$($deep.embed_profile.profile)".Trim() }
+        if ($deep.collection) { $boundCollection = "$($deep.collection)".Trim() }
+        if ($boundProfile -and $boundProfile -ne "$($space.profile)") {
+            throw "replica mem0 is bound to embedding profile '$boundProfile', but the restored set is '$($space.profile)' (set $Stamp)"
+        }
+        if ($collectionGiven) {
+            # Restoring under a name of the operator's own is the documented way to bind it themselves afterwards, so
+            # the server cannot be bound to it yet and this would throw after the upload. Say so instead of comparing.
+            Write-Host "    note: restored under the -Collection name '$Collection'; the server's binding ($(if ($boundCollection) { "'$boundCollection'" } else { 'not reported' })) was not checked against it, so bind it before relying on this replica"
+        } elseif ($boundCollection -and $boundCollection -ne $Collection) {
+            throw "replica mem0 is bound to collection '$boundCollection', but the set was restored into '$Collection' (set $Stamp)"
+        }
+        if ($deep.PSObject.Properties.Name -contains 'ok' -and $deep.ok -eq $false) {
+            throw "replica /health/deep reported ok=false for set $Stamp`: $deepRaw"
+        }
     }
-    if ($collectionGiven) {
-        # Restoring under a name of the operator's own is the documented way to bind it themselves afterwards, so
-        # the server cannot be bound to it yet and this would throw after the upload. Say so instead of comparing.
-        Write-Host "    note: restored under the -Collection name '$Collection'; the server's binding ($(if ($boundCollection) { "'$boundCollection'" } else { 'not reported' })) was not checked against it, so bind it before relying on this replica"
-    } elseif ($boundCollection -and $boundCollection -ne $Collection) {
-        throw "replica mem0 is bound to collection '$boundCollection', but the set was restored into '$Collection' (set $Stamp)"
+    $pts = Wsl "curl -sf -m 10 'http://127.0.0.1:6333/collections/$Collection' | jq -r '.result.points_count'"
+    # v1.23.1: "restored" means the set's manifest count, not whatever collection happens to exist.
+    $manifest = "$BackupDir\manifest-$Stamp.json"
+    if (Test-Path $manifest) {
+        $expected = $null
+        try { $m = Get-Content -Raw $manifest | ConvertFrom-Json; $expected = $m.counts.qdrant_points; if ($null -eq $expected) { $expected = $m.qdrant_points } } catch { $expected = $null }
+        if ($null -ne $expected -and ([int]"$expected".Trim() -ne [int]"$pts".Trim())) {
+            throw "replica point count $($pts.Trim()) != manifest qdrant_points $expected for set $Stamp - the snapshot upload did not replace the collection"
+        }
     }
+    Write-Host "    replica live: $($pts.Trim()) memories restored (set $Stamp)" -ForegroundColor Green
+} catch {
+    Wsl "systemctl --user stop mem0.service qdrant.service 2>/dev/null; true" | Out-Null
+    throw
 }
-$pts = Wsl "curl -sf -m 10 'http://127.0.0.1:6333/collections/$Collection' | jq -r '.result.points_count'"
-# v1.23.1: "restored" means the set's manifest count, not whatever collection happens to exist.
-$manifest = "$BackupDir\manifest-$Stamp.json"
-if (Test-Path $manifest) {
-    $expected = $null
-    try { $m = Get-Content -Raw $manifest | ConvertFrom-Json; $expected = $m.counts.qdrant_points; if ($null -eq $expected) { $expected = $m.qdrant_points } } catch { $expected = $null }
-    if ($null -ne $expected -and ([int]"$expected".Trim() -ne [int]"$pts".Trim())) {
-        throw "replica point count $($pts.Trim()) != manifest qdrant_points $expected for set $Stamp - the snapshot upload did not replace the collection"
-    }
-}
-Write-Host "    replica live: $($pts.Trim()) memories restored (set $Stamp)" -ForegroundColor Green

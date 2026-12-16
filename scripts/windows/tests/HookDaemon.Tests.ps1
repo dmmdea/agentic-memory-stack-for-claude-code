@@ -1,4 +1,4 @@
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
+﻿#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 # HookDaemon.Tests.ps1 — v0.20 A.5: Pester 5 coverage of the resident-daemon
 # client (user-prompt-lib.ps1) and the daemon protocol dispatcher
 # (mem0-hook-daemon.ps1 -DefineOnly).
@@ -779,5 +779,22 @@ Describe 'cold-embedder: a 503 with reason cold-embedder is retried once and nam
         $diag = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($r.diag_b64))
         $diag | Should -Match '^cold-embedder retried=1 ok=True daemon_ms=\d+'
         $diag | Should -Match 'episode_id=11'
+    }
+
+    It 'travel-mode connect timeout: offline-mode.json tightens connect timeout and Invoke-Mem0Post fails fast instead of burning BundleBudgetMs' {
+        Get-Mem0ConnectTimeoutMs -StateDir $script:stateDir | Should -Be 1500
+        Set-Content -LiteralPath (Join-Path $script:stateDir 'offline-mode.json') -Value '{"mode":"offline","consecutive_down":3,"consecutive_up":0}' -Encoding utf8
+        Get-Mem0ConnectTimeoutMs -StateDir $script:stateDir | Should -Be 350
+        # Blackhole TEST-NET-1 IP (RFC 5737): silent SYN drop must abort in ~350ms, not wait 5000ms.
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $threw = $false
+        try {
+            Invoke-Mem0Post -Uri 'http://192.0.2.1:18791/v1/context/bundle' -Body '{}' -ApiKey 'k' -TimeoutMs 5000 -ConnectTimeoutMs 350 | Out-Null
+        } catch {
+            $threw = $true
+        }
+        $sw.Stop()
+        $threw | Should -BeTrue
+        $sw.ElapsedMilliseconds | Should -BeLessThan 2000 -Because 'fast connect failure must leave bundle budget for local-replica failover'
     }
 }

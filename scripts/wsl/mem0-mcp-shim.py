@@ -119,6 +119,19 @@ def _now_iso() -> str:
 def _timeout(read: float = _READ_TIMEOUT) -> "httpx.Timeout":
     return httpx.Timeout(connect=_CONNECT_TIMEOUT, read=read, write=read, pool=_CONNECT_TIMEOUT)
 
+_ORIG_HTTPX_REQUEST = httpx.request
+_HTTP_CLIENT: httpx.Client | None = None
+
+def _http_request(method: str, url: str, **kw):
+    """Reuse a persistent keep-alive httpx.Client in production while honoring
+    monkeypatch.setattr(httpx, 'request', ...) in unit tests."""
+    global _HTTP_CLIENT
+    if httpx.request is not _ORIG_HTTPX_REQUEST:
+        return httpx.request(method, url, **kw)
+    if _HTTP_CLIENT is None:
+        _HTTP_CLIENT = httpx.Client()
+    return _HTTP_CLIENT.request(method, url, **kw)
+
 def _request(method: str, path: str, *, json: dict | None = None, params: dict | None = None,
              read_timeout: float = _READ_TIMEOUT):
     """Reads: try authority (short connect), else fail over to the local replica.
@@ -131,7 +144,7 @@ def _request(method: str, path: str, *, json: dict | None = None, params: dict |
         targets.append((LOCAL_URL, "local-replica"))
     for url, source in targets:
         try:
-            r = httpx.request(method, f"{url}{path}", json=json, params=params,
+            r = _http_request(method, f"{url}{path}", json=json, params=params,
                               headers=_headers(), timeout=_timeout(read_timeout))
         except _FAILOVER_EXC as e:
             last_exc = e
@@ -172,7 +185,7 @@ def _authority_only(method: str, path: str, *, json: dict | None = None,
     carries the status and the server's detail, so the caller can read WHY it was refused."""
     extra = {"params": params} if params else {}
     try:
-        r = httpx.request(method, f"{AUTHORITY_URL}{path}", json=json,
+        r = _http_request(method, f"{AUTHORITY_URL}{path}", json=json,
                           headers=_headers(), timeout=_timeout(read_timeout), **extra)
     except _FAILOVER_EXC:
         raise OfflineError()
@@ -1227,6 +1240,8 @@ def _drain_outbox_async() -> None:
             return
         drainer = Path(__file__).resolve().parent / "replay-ops.py"
         if not drainer.exists():
+            drainer = Path.home() / "apps" / "mem0-scripts" / "replay-ops.py"
+        if not drainer.exists():
             return
         log = Path.home() / ".mem0" / "outbox-drain.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -1248,7 +1263,7 @@ def _drain_outbox_async() -> None:
 # (AMS-02). A stale copy carries a stale literal here, the server compares it to its own
 # STACK_VERSION, and the mcp-shim manifest row goes 'degraded'.
 # BUMPED WITH THE REPO VERSION — mem0-server/tests/test_capabilities.py pins the two.
-SHIM_STACK_VERSION = "1.43.0"
+SHIM_STACK_VERSION = "1.44.0"
 
 
 def _write_start_receipt() -> None:

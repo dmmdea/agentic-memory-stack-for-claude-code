@@ -1974,6 +1974,55 @@ function Get-Mem0BundleFailoverUrl {
     return 'http://127.0.0.1:18791'
 }
 
+function Get-Mem0ConnectTimeoutMs {
+    # Travel-mode aware TCP connect timeout for non-loopback authority POSTs.
+    # Online default: 1500 ms (matches mem0-mcp-shim.py _CONNECT_TIMEOUT = 1.5s), leaving
+    # ~6 s of the 7.5 s bundle budget for local-replica failover when the link drops.
+    # Offline (offline-mode.json mode=offline): 350 ms so a newly recovered authority still
+    # wins on reconnect while silent SYN drops fail over to local-replica fast instead of
+    # burning the 7 s request timeout.
+    param([string]$StateDir = (Join-Path (Get-AmsHomeDir) (Join-Path '.claude' 'state')))
+    try {
+        $p = Join-Path $StateDir 'offline-mode.json'
+        if ([System.IO.File]::Exists($p)) {
+            $txt = [System.IO.File]::ReadAllText($p)
+            if ($txt -match '"mode"\s*:\s*"offline"') { return 350 }
+        }
+    } catch {}
+    return 1500
+}
+
+function Assert-Mem0TcpReachable {
+    # Fast connect pre-check for non-loopback HTTP targets when no warm keep-alive
+    # connection is open in ServicePoint. HttpWebRequest.Timeout spans connect + read
+    # together (7000 ms for cold embedder waits), so a silent Tailscale SYN drop would
+    # otherwise burn the full 7000 ms and leave < 500 ms for local-replica failover.
+    param([System.Uri]$ParsedUri, [int]$ConnectTimeoutMs = 1500)
+    if ($null -eq $ParsedUri -or $ParsedUri.IsLoopback -or $ConnectTimeoutMs -le 0) { return }
+    try {
+        $sp = [System.Net.ServicePointManager]::FindServicePoint($ParsedUri)
+        if ($null -ne $sp -and $sp.CurrentConnections -gt 0) { return }
+    } catch {}
+    $hostName = $ParsedUri.Host
+    $port = $ParsedUri.Port
+    if (-not $hostName -or $port -le 0) { return }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $client.BeginConnect($hostName, $port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($ConnectTimeoutMs, $false)) {
+            throw (New-Object System.Net.WebException("Connect timed out after ${ConnectTimeoutMs}ms to ${hostName}:${port}", [System.Net.WebExceptionStatus]::ConnectFailure))
+        }
+        $client.EndConnect($ar)
+    } catch [System.Net.WebException] {
+        throw
+    } catch {
+        throw (New-Object System.Net.WebException(("Connect failed to ${hostName}:${port}: " + $_.Exception.Message), $_.Exception, [System.Net.WebExceptionStatus]::ConnectFailure, $null))
+    } finally {
+        try { $client.Close() } catch {}
+        try { $client.Dispose() } catch {}
+    }
+}
+
 function Invoke-Mem0Post {
     # Raw POST -> response text. No proxy lookup, explicit timeout. Throws on
     # HTTP/network errors (callers wrap in try/catch). KEEP IN SYNC with the
@@ -1988,7 +2037,14 @@ function Invoke-Mem0Post {
     # retry once. Socket/timeout failures (no Response) propagate unchanged.
     # The extract's local copy stays the plain version on purpose: it only ever
     # wraps this in try/catch and logs the message.
-    param([string]$Uri, [string]$Body, [string]$ApiKey, [int]$TimeoutMs = 3000)
+    param([string]$Uri, [string]$Body, [string]$ApiKey, [int]$TimeoutMs = 3000, [int]$ConnectTimeoutMs = -1)
+    $parsedUri = $null
+    if ([System.Uri]::TryCreate($Uri, [System.UriKind]::Absolute, [ref]$parsedUri) -and (-not $parsedUri.IsLoopback)) {
+        $effConnect = if ($ConnectTimeoutMs -ge 0) { $ConnectTimeoutMs } else { Get-Mem0ConnectTimeoutMs }
+        if ($effConnect -gt 0 -and $effConnect -lt $TimeoutMs) {
+            Assert-Mem0TcpReachable -ParsedUri $parsedUri -ConnectTimeoutMs $effConnect
+        }
+    }
     $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Uri)
     $req.Method = 'POST'
     $req.ContentType = 'application/json'

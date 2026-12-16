@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dmmdea/agentic-memory-stack-for-claude-code/ams-store/internal/testutil"
 )
@@ -58,6 +59,28 @@ func TestMigrated_TrailerRoundTripsThroughHistory(t *testing.T) {
 	}
 	if !strings.Contains(body, MigratedTrailer("fact3.md", "stub-id-0001")) {
 		t.Errorf("the trailer is not in the commit body:\n%s", body)
+	}
+
+	// HEAD-cached lookup: workspace-isolated and auto-invalidated when HEAD moves.
+	cached := NewHistoryMigrated(repo)
+	if got, ok := cached.MigratedForWorkspace("ws", "fact3.md"); !ok || got != id {
+		t.Errorf("cached MigratedForWorkspace(ws, fact3.md) = %q,%v; want %q,true", got, ok, id)
+	}
+	if _, ok := cached.MigratedForWorkspace("other-ws", "fact3.md"); ok {
+		t.Error("cached MigratedForWorkspace must stay isolated to workspaces the commit touched")
+	}
+	if _, ok := cached.MigratedForWorkspace("ws", "fact4.md"); ok {
+		t.Error("cached MigratedForWorkspace must not resolve an unmigrated slug")
+	}
+	res2 := f.apply([]Decision{migrate("fact4.md")}, func(o *Options) {
+		o.History = repo
+		o.Now = o.Now.Add(24 * time.Hour)
+	})
+	if res2.Migrated != 1 || res2.Commit == "" {
+		t.Fatalf("second migration failed: %+v", res2)
+	}
+	if got, ok := cached.MigratedForWorkspace("ws", "fact4.md"); !ok || got == "" {
+		t.Errorf("cached lookup did not refresh after HEAD advanced: %q,%v", got, ok)
 	}
 }
 

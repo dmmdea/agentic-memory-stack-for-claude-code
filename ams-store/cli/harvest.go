@@ -81,6 +81,8 @@ func runHarvest(env Env, args []string) int {
 		return code
 	}
 
+	migrated := newMigratedLookup(roots)
+	deleted := newDeletedLookup(roots)
 	report := harvestReport{Verb: "harvest", Stores: make([]*derive.Result, 0, len(stores))}
 	exit := ExitOK
 	for _, st := range stores {
@@ -90,8 +92,8 @@ func runHarvest(env Env, args []string) int {
 			Now:   now,
 			// Decision Q8: the id comes from the judge's deletion commit, so harvest is
 			// where a re-created slug gets its `migrated:` key back.
-			Migrated: newMigratedLookup(roots),
-			Deleted:  newDeletedLookup(roots),
+			Migrated: migrated,
+			Deleted:  deleted,
 			Log:      env.Stderr,
 		})
 		if res != nil {
